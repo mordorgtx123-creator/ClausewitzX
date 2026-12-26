@@ -246,6 +246,10 @@ if ($Uninstall) {
         ((Get-ChildItem -LiteralPath $DstPlugins -Force | Measure-Object).Count -eq 0)) {
         Remove-Item -LiteralPath $DstPlugins -Force
     }
+    $installedUpd = Join-Path $DataRoot 'updater.ps1'
+    if (Test-Path -LiteralPath $installedUpd -PathType Leaf) {
+        Remove-Item -LiteralPath $installedUpd -Force -ErrorAction SilentlyContinue
+    }
     Write-Host "Uninstall complete. User settings/logs retained at: $DataRoot" -ForegroundColor Green
     exit 0
 }

@@ -69,6 +69,7 @@ void Shutdown() noexcept;
 
 void StartCheckAsync(bool force = false) noexcept;
 void StartDownloadAndApplyAsync(bool relaunch_game) noexcept;
+void SkipCurrentVersion() noexcept;
 bool OpenReleasePageInBrowser() noexcept;
 
 // Clears runtime caches (sig_cache.bin, boot_cache/*, updates/staging/*).

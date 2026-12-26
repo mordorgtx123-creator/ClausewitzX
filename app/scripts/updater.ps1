@@ -2,11 +2,12 @@
 .SYNOPSIS
     Safe out-of-process updater for ClausewitzX.
 .DESCRIPTION
-    Waits for hoi4.exe to exit, extracts the downloaded release archive,
+    Waits for hoi4.exe to exit, validates the archive against path traversal (Zip Slip),
     verifies SHA-256 hashes of BOTH DLLs before touching the game directory,
     keeps a one-step rollback backup in %LOCALAPPDATA%\ClausewitzX\updates\backup\,
-    replaces version.dll and plugins\clausewitzx_core.dll, optionally clears stale
-    runtime caches (never config.json/logs/saves), and optionally relaunches hoi4.exe.
+    replaces version.dll and plugins\clausewitzx_core.dll atomically with rollback on error,
+    optionally clears stale runtime caches (never config.json/logs/saves),
+    and optionally relaunches hoi4.exe inside GameDir.
 #>
 [CmdletBinding()]
 param(
@@ -37,6 +38,15 @@ function Sha256Upper([string]$file) {
     return (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToUpperInvariant()
 }
 
+function Assert-NoReparse([string]$path) {
+    if (Test-Path -LiteralPath $path) {
+        $item = Get-Item -LiteralPath $path -Force
+        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            throw "Refusing reparse point/symlink: $path"
+        }
+    }
+}
+
 try {
     Write-UpdLog "Updater started (WaitPid=$WaitPid, CleanCache=$CleanCache)"
     $expVer  = $ExpectedVersionSha.Trim().ToUpperInvariant()
@@ -60,15 +70,47 @@ try {
         throw "Update archive missing: $ZipPath"
     }
 
+    $dstVer     = Join-Path $GameDir 'version.dll'
+    $dstPlugins = Join-Path $GameDir 'plugins'
+    $dstCore    = Join-Path $dstPlugins 'clausewitzx_core.dll'
+    $dstMarker  = Join-Path $dstPlugins '.clausewitzx_installed'
+    $dstBak     = Join-Path $GameDir 'version.dll.bak'
+    foreach ($entry in @($GameDir, $dstPlugins, $dstVer, $dstCore, $dstMarker, $dstBak)) {
+        Assert-NoReparse $entry
+    }
+
     $extractDir = Join-Path $DataRoot 'updates\staging\extracted'
     if (Test-Path -LiteralPath $extractDir) {
         Remove-Item -LiteralPath $extractDir -Recurse -Force
     }
     [void][IO.Directory]::CreateDirectory($extractDir)
+    $extractRootFull = [IO.Path]::GetFullPath($extractDir).TrimEnd('\') + '\'
+
+    # Validate archive entries against path traversal (Zip Slip) before extracting.
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $archive = [IO.Compression.ZipFile]::OpenRead($ZipPath)
+    try {
+        foreach ($e in $archive.Entries) {
+            if ([string]::IsNullOrEmpty($e.FullName)) { continue }
+            if ($e.FullName -match '^[\\/]' -or $e.FullName -match '^[A-Za-z]:') {
+                throw "Refusing absolute path inside zip: $($e.FullName)"
+            }
+            $destPath = [IO.Path]::GetFullPath((Join-Path $extractDir $e.FullName))
+            if (-not $destPath.StartsWith($extractRootFull, [StringComparison]::OrdinalIgnoreCase)) {
+                throw "Refusing path traversal inside zip: $($e.FullName)"
+            }
+        }
+    } finally {
+        $archive.Dispose()
+    }
+
     Expand-Archive -LiteralPath $ZipPath -DestinationPath $extractDir -Force
 
-    $newVer = Get-ChildItem -LiteralPath $extractDir -Recurse -Filter 'version.dll' -File | Select-Object -First 1
-    $newCore = Get-ChildItem -LiteralPath $extractDir -Recurse -Filter 'clausewitzx_core.dll' -File | Select-Object -First 1
+    # Prefer exact expected release layout first (root version.dll + plugins\clausewitzx_core.dll).
+    $candVer = Join-Path $extractDir 'version.dll'
+    $candCore = Join-Path $extractDir 'plugins\clausewitzx_core.dll'
+    $newVer  = if (Test-Path -LiteralPath $candVer -PathType Leaf) { Get-Item -LiteralPath $candVer } else { Get-ChildItem -LiteralPath $extractDir -Recurse -Filter 'version.dll' -File | Select-Object -First 1 }
+    $newCore = if (Test-Path -LiteralPath $candCore -PathType Leaf) { Get-Item -LiteralPath $candCore } else { Get-ChildItem -LiteralPath $extractDir -Recurse -Filter 'clausewitzx_core.dll' -File | Select-Object -First 1 }
     if (-not $newVer -or -not $newCore) {
         throw 'Release archive is missing version.dll or clausewitzx_core.dll.'
     }
@@ -82,31 +124,23 @@ try {
         throw "clausewitzx_core.dll SHA-256 mismatch (expected $expCore, got $gotCoreSha)."
     }
 
-    $dstVer     = Join-Path $GameDir 'version.dll'
-    $dstPlugins = Join-Path $GameDir 'plugins'
-    $dstCore    = Join-Path $dstPlugins 'clausewitzx_core.dll'
-    $dstMarker  = Join-Path $dstPlugins '.clausewitzx_installed'
-    $dstBak     = Join-Path $GameDir 'version.dll.bak'
-
     # Keep a one-step backup of the previous working DLL pair.
     $backupDir = Join-Path $DataRoot 'updates\backup'
     if (Test-Path -LiteralPath $backupDir) {
         Remove-Item -LiteralPath $backupDir -Recurse -Force
     }
     [void][IO.Directory]::CreateDirectory($backupDir)
-    if (Test-Path -LiteralPath $dstVer -PathType Leaf) {
-        Copy-Item -LiteralPath $dstVer -Destination (Join-Path $backupDir 'version.dll') -Force
-    }
-    if (Test-Path -LiteralPath $dstCore -PathType Leaf) {
-        Copy-Item -LiteralPath $dstCore -Destination (Join-Path $backupDir 'clausewitzx_core.dll') -Force
-    }
+    $hadOldVer  = Test-Path -LiteralPath $dstVer -PathType Leaf
+    $hadOldCore = Test-Path -LiteralPath $dstCore -PathType Leaf
+    if ($hadOldVer)  { Copy-Item -LiteralPath $dstVer  -Destination (Join-Path $backupDir 'version.dll') -Force }
+    if ($hadOldCore) { Copy-Item -LiteralPath $dstCore -Destination (Join-Path $backupDir 'clausewitzx_core.dll') -Force }
 
-    # Replace DLLs with brief retry in case Windows/AV still holds the section.
+    # Replace DLLs with brief retry and automatic rollback on partial failure.
     [void][IO.Directory]::CreateDirectory($dstPlugins)
     $copied = $false
     for ($i = 0; $i -lt 40; $i++) {
         try {
-            Copy-Item -LiteralPath $newVer.FullName -Destination $dstVer -Force
+            Copy-Item -LiteralPath $newVer.FullName  -Destination $dstVer  -Force
             Copy-Item -LiteralPath $newCore.FullName -Destination $dstCore -Force
             $copied = $true
             break
@@ -115,14 +149,16 @@ try {
         }
     }
     if (-not $copied) {
-        throw 'Could not replace DLL files (locked by another process or antivirus).'
+        if ($hadOldVer)  { Copy-Item -LiteralPath (Join-Path $backupDir 'version.dll') -Destination $dstVer -Force -ErrorAction SilentlyContinue }
+        if ($hadOldCore) { Copy-Item -LiteralPath (Join-Path $backupDir 'clausewitzx_core.dll') -Destination $dstCore -Force -ErrorAction SilentlyContinue }
+        throw 'Could not replace DLL files (locked by another process or antivirus). Rolled back.'
     }
 
     # Also refresh installed updater.ps1 if included in the archive.
-    $newUpd = Get-ChildItem -LiteralPath $extractDir -Recurse -Filter 'updater.ps1' -File | Select-Object -First 1
+    $candUpd = Join-Path $extractDir 'app\scripts\updater.ps1'
+    $newUpd  = if (Test-Path -LiteralPath $candUpd -PathType Leaf) { Get-Item -LiteralPath $candUpd } else { Get-ChildItem -LiteralPath $extractDir -Recurse -Filter 'updater.ps1' -File | Select-Object -First 1 }
     if ($newUpd) {
-        $dstUpd = Join-Path $DataRoot 'updater.ps1'
-        Copy-Item -LiteralPath $newUpd.FullName -Destination $dstUpd -Force -ErrorAction SilentlyContinue
+        Copy-Item -LiteralPath $newUpd.FullName -Destination (Join-Path $DataRoot 'updater.ps1') -Force -ErrorAction SilentlyContinue
     }
 
     $bakSha = Sha256Upper $dstBak
@@ -149,9 +185,16 @@ try {
 
     Write-UpdLog "Update applied successfully (version.dll=$gotVerSha, clausewitzx_core.dll=$gotCoreSha)."
 
+    # Only relaunch hoi4.exe located directly inside GameDir.
     if ($RelaunchExe -and (Test-Path -LiteralPath $RelaunchExe -PathType Leaf)) {
-        Start-Process -FilePath $RelaunchExe -WorkingDirectory $GameDir | Out-Null
-        Write-UpdLog "Relaunched $RelaunchExe"
+        $expectedExe = [IO.Path]::GetFullPath((Join-Path $GameDir 'hoi4.exe'))
+        $actualExe   = [IO.Path]::GetFullPath($RelaunchExe)
+        if ($actualExe -ieq $expectedExe) {
+            Start-Process -FilePath $actualExe -WorkingDirectory $GameDir | Out-Null
+            Write-UpdLog "Relaunched $actualExe"
+        } else {
+            Write-UpdLog "Refused unexpected RelaunchExe path: $actualExe"
+        }
     }
     exit 0
 } catch {

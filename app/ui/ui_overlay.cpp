@@ -713,8 +713,10 @@ void RenderUpdatesAndCacheSection() {
                 ImGui::TextWrapped("%s", notes.c_str());
                 ImGui::TreePop();
             }
-            ImGui::Checkbox(UiText("Перезапустить игру после обновления", "Relaunch game after update"),
-                            &g_ctx.config->updater_relaunch);
+            if (ImGui::Checkbox(UiText("Перезапустить игру после обновления", "Relaunch game after update"),
+                                &g_ctx.config->updater_relaunch)) {
+                SaveConfig();
+            }
             if (ImGui::Button(UiText("Обновить и закрыть игру", "Update and close game"))) {
                 SaveConfig();
                 updater::StartDownloadAndApplyAsync(g_ctx.config->updater_relaunch);
@@ -723,8 +725,7 @@ void RenderUpdatesAndCacheSection() {
             if (ImGui::Button(UiText("Пропустить версию", "Skip version"))) {
                 g_ctx.config->skipped_update_version = snap.manifest.version;
                 SaveConfig();
-                updater::UpdateConfig(g_ctx.config->update_manifest_url, g_ctx.config->skipped_update_version);
-                updater::StartCheckAsync(false);
+                updater::SkipCurrentVersion();
             }
             if (!snap.manifest.release_page_url.empty() || !snap.manifest.download_url.empty()) {
                 ImGui::SameLine();

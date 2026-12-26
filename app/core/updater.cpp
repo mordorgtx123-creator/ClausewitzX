@@ -158,15 +158,20 @@ bool HttpGetBytes(const std::string& url, DWORD max_bytes, bool track_progress,
     uc.dwStructSize = sizeof(uc);
     wchar_t host[256]{};
     wchar_t path[2048]{};
+    wchar_t extra[1024]{};
     uc.lpszHostName = host;
     uc.dwHostNameLength = static_cast<DWORD>(std::size(host));
     uc.lpszUrlPath = path;
     uc.dwUrlPathLength = static_cast<DWORD>(std::size(path));
+    uc.lpszExtraInfo = extra;
+    uc.dwExtraInfoLength = static_cast<DWORD>(std::size(extra));
     if (!WinHttpCrackUrl(wurl.c_str(), static_cast<DWORD>(wurl.size()), 0, &uc)) {
         err_ru = "Не удалось разобрать адрес обновления.";
         err_en = "Could not parse update URL.";
         return false;
     }
+    std::wstring req_path = path[0] ? std::wstring(path) : std::wstring(L"/");
+    if (extra[0]) req_path += extra;
 
     const bool is_https = (uc.nScheme == INTERNET_SCHEME_HTTPS);
     HINTERNET hSession = WinHttpOpen(L"ClausewitzX-Updater/1.1",
@@ -180,7 +185,7 @@ bool HttpGetBytes(const std::string& url, DWORD max_bytes, bool track_progress,
     }
     WinHttpSetTimeouts(hSession, kHttpTimeoutMs, kHttpTimeoutMs, kHttpTimeoutMs,
                        track_progress ? 30000u : kHttpTimeoutMs);
-    DWORD redirect_policy = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
+    DWORD redirect_policy = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
     WinHttpSetOption(hSession, WINHTTP_OPTION_REDIRECT_POLICY, &redirect_policy, sizeof(redirect_policy));
 
     HINTERNET hConnect = WinHttpConnect(hSession, host, uc.nPort, 0);
@@ -192,7 +197,7 @@ bool HttpGetBytes(const std::string& url, DWORD max_bytes, bool track_progress,
     }
 
     const DWORD flags = is_https ? WINHTTP_FLAG_SECURE : 0u;
-    HINTERNET hReq = WinHttpOpenRequest(hConnect, L"GET", path[0] ? path : L"/",
+    HINTERNET hReq = WinHttpOpenRequest(hConnect, L"GET", req_path.c_str(),
                                         nullptr, WINHTTP_NO_REFERER,
                                         WINHTTP_DEFAULT_ACCEPT_TYPES, flags);
     if (!hReq) {
@@ -328,19 +333,47 @@ bool ParseManifest(const std::string& text, UpdateManifest& out, std::string& er
     if (!out.release_page_url.empty() && !IsAllowedUpdateUrl(out.release_page_url)) {
         out.release_page_url.clear();
     }
-    if (!out.sha256_zip.empty() && !IsHexSha256(out.sha256_zip)) out.sha256_zip.clear();
-    if (!out.sha256_version.empty() && !IsHexSha256(out.sha256_version)) out.sha256_version.clear();
-    if (!out.sha256_core.empty() && !IsHexSha256(out.sha256_core)) out.sha256_core.clear();
+    if (!out.sha256_zip.empty() && !IsHexSha256(out.sha256_zip)) {
+        err_ru = "Некорректный sha256_zip в manifest.json.";
+        err_en = "Invalid sha256_zip in manifest.json.";
+        return false;
+    }
+    if (!out.sha256_version.empty() && !IsHexSha256(out.sha256_version)) {
+        err_ru = "Некорректный sha256_version в manifest.json.";
+        err_en = "Invalid sha256_version in manifest.json.";
+        return false;
+    }
+    if (!out.sha256_core.empty() && !IsHexSha256(out.sha256_core)) {
+        err_ru = "Некорректный sha256_core в manifest.json.";
+        err_en = "Invalid sha256_core in manifest.json.";
+        return false;
+    }
     return true;
 }
 
 std::wstring QuotePsArg(const std::wstring& s) {
-    std::wstring out = L"\"";
-    for (wchar_t c : s) {
-        if (c == L'"') out += L"\\\"";
-        else out += c;
+    // Strip trailing slashes only when not a drive root (e.g. C:\), and escape per CommandLineToArgvW.
+    std::wstring val = s;
+    while (val.size() > 3 && (val.back() == L'\\' || val.back() == L'/')) {
+        val.pop_back();
     }
-    out += L"\"";
+    std::wstring out = L"\"";
+    size_t backslashes = 0;
+    for (wchar_t c : val) {
+        if (c == L'\\') {
+            ++backslashes;
+        } else if (c == L'"') {
+            out.append(backslashes * 2 + 1, L'\\');
+            out.push_back(L'"');
+            backslashes = 0;
+        } else {
+            out.append(backslashes, L'\\');
+            out.push_back(c);
+            backslashes = 0;
+        }
+    }
+    out.append(backslashes * 2, L'\\');
+    out.push_back(L'"');
     return out;
 }
 
@@ -570,13 +603,13 @@ void RemoveFileSafe(const std::filesystem::path& p, CacheClearResult& res) noexc
 }
 
 void ClearDirectoryContents(const std::filesystem::path& dir, CacheClearResult& res) noexcept {
-    std::error_code ec;
-    if (!std::filesystem::exists(dir, ec) || !std::filesystem::is_directory(dir, ec)) return;
-    for (std::filesystem::recursive_directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
-        if (it->is_regular_file(ec)) {
-            const auto sz = it->file_size(ec);
-            std::error_code rec;
-            if (std::filesystem::remove(it->path(), rec)) {
+    std::error_code iter_ec;
+    if (!std::filesystem::exists(dir, iter_ec) || iter_ec || !std::filesystem::is_directory(dir, iter_ec) || iter_ec) return;
+    for (std::filesystem::recursive_directory_iterator it(dir, iter_ec), end; !iter_ec && it != end; it.increment(iter_ec)) {
+        std::error_code f_ec;
+        if (it->is_regular_file(f_ec) && !f_ec) {
+            const auto sz = it->file_size(f_ec);
+            if (!f_ec && std::filesystem::remove(it->path(), f_ec) && !f_ec) {
                 res.files_removed += 1;
                 res.bytes_freed += static_cast<uint64_t>(sz);
             } else {
@@ -622,10 +655,22 @@ Hoi4Compat CheckHoi4Compatibility(const std::string& current_hoi4_ver,
 }
 
 bool IsAllowedUpdateUrl(const std::string& url) noexcept {
-    const std::string l = ToLowerAscii(TrimAscii(url));
-    if (l.rfind("https://", 0) == 0 && l.size() > 8) return true;
-    // Allow loopback HTTP strictly for local verification/testing.
-    if (l.rfind("http://127.0.0.1", 0) == 0 || l.rfind("http://localhost", 0) == 0) return true;
+    const std::string trimmed = TrimAscii(url);
+    if (trimmed.empty()) return false;
+    const std::wstring wurl = storage::Utf8ToWide(trimmed);
+    if (wurl.empty()) return false;
+    URL_COMPONENTS uc{};
+    uc.dwStructSize = sizeof(uc);
+    wchar_t host[256]{};
+    uc.lpszHostName = host;
+    uc.dwHostNameLength = static_cast<DWORD>(std::size(host));
+    if (!WinHttpCrackUrl(wurl.c_str(), static_cast<DWORD>(wurl.size()), 0, &uc)) return false;
+    if (uc.dwHostNameLength == 0 || host[0] == L'\0') return false;
+    if (uc.nScheme == INTERNET_SCHEME_HTTPS) return true;
+    // Allow plain HTTP strictly on exact loopback hosts for local testing.
+    if (uc.nScheme == INTERNET_SCHEME_HTTP) {
+        return _wcsicmp(host, L"127.0.0.1") == 0 || _wcsicmp(host, L"localhost") == 0;
+    }
     return false;
 }
 
@@ -702,6 +747,16 @@ void StartDownloadAndApplyAsync(bool relaunch_game) noexcept {
         g_worker = std::thread(&RunDownloadWorker, relaunch_game);
     } catch (...) {
         g_busy.store(false, std::memory_order_release);
+    }
+}
+
+void SkipCurrentVersion() noexcept {
+    std::lock_guard<std::mutex> lk(g_mu);
+    if (!g_snap.manifest.version.empty()) {
+        g_skipped_version = g_snap.manifest.version;
+        if (g_snap.state == UpdateState::UpdateAvailable) {
+            g_snap.state = UpdateState::Skipped;
+        }
     }
 }
 
