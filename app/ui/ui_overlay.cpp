@@ -1077,8 +1077,8 @@ void RenderMainDashboard() {
                 g_ctx.config->speed5_idle_timeout_ms = static_cast<uint32_t>(std::clamp(idle_ms,50,5000));
             });
         ImGui::EndDisabled();
-        ImGui::TextDisabled("%s",UiText("Изменение частоты погоды и ИИ: недоступно до проверки корректности.",
-                                           "Weather and aggressive AI skips are disabled pending correctness evidence."));
+        ImGui::TextDisabled("%s",UiText("Настройка частоты погоды и ИИ недоступна в этом выпуске.",
+                                           "Weather and AI cadence tuning is unavailable in this release."));
     }
 
     RenderLivePanel();

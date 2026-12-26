@@ -34,12 +34,11 @@ constexpr GuardMaintenance GuardOnlyAction(const ModuleDescriptor& d,ModuleStatu
     return status==ModuleStatus::Active&&initialized?GuardMaintenance::DisableRunning:GuardMaintenance::MarkBlocked;
 }
 
-// A measurement only marks the state dirty. The owner takes a snapshot before
 // Free-form labels and day IDs alone are not verified workload fingerprints.
 inline bool HasComparableWorkloadProof(std::string_view build,std::string_view save,std::string_view protocol) noexcept {
     return !build.empty()&&!save.empty()&&!protocol.empty();
 }
-//
+// A measurement only marks the state dirty. The owner takes a snapshot before
 // persistence; a newer request made during the write remains pending.
 inline std::string GuardWindowScope(std::string_view cohort,std::uint64_t first,std::uint64_t last){
     if(cohort.empty()||cohort.size()>48||!first||last<first||last-first!=4)return {};

@@ -207,15 +207,11 @@ void EnsureImGuiInitialized(IDXGISwapChain* sc) {
 }
 
 HRESULT STDMETHODCALLTYPE DetourPresent(IDXGISwapChain* sc, UINT sync_interval, UINT flags) {
-    // Global ID3D11DeviceContext state-bind caching is intentionally omitted:
-    // hooking D3D11 context vtables conflicts with Steam/RTSS/Discord overlays and
-    // deferred command lists while HOI4 is simulation-CPU-bound.
-    // sub_dx11_flip_model is also intentionally omitted (honest audit):
-    // DeferredCoreLoaderThread runs asynchronously so hoi4.exe creates its swapchain
-    // before InstallDx11Hook(); DXGI_SWAP_EFFECT cannot be switched post-creation
-    // via ResizeBuffers, and forcing Flip-Model on hybrid Intel HD 4600 + headless
-    // P106-100 + DXGI duplication risks fullscreen/overlay instability.
-    // Our own overlay draw below preserves RTV/DSV and auxiliary shader stages losslessly.
+    // Immediate-context DX11 state caching is gated by IsDx11StateCacheEnabled() below
+    // (never attached in vanilla_bypass). Our overlay draw preserves RTV/DSV and
+    // auxiliary shader stages losslessly.
+    // Flip-Model swapchain override is omitted because hoi4.exe creates its swapchain
+    // before InstallDx11Hook() runs asynchronously.
     EnsureImGuiInitialized(sc);
     if(sc!=g_overlay_chain)return g_orig_present(sc,sync_interval,flags);
     xray::MarkFirstPresent();

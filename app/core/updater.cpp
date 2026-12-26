@@ -33,6 +33,7 @@ constexpr DWORD kMaxPackageBytes  = 64u * 1024u * 1024u;
 constexpr DWORD kHttpTimeoutMs    = 4000u;
 
 std::mutex g_mu;
+std::mutex g_worker_mu;
 UpdateSnapshot g_snap{};
 std::wstring g_exe_path;
 std::wstring g_game_dir;
@@ -42,9 +43,14 @@ std::atomic<bool> g_busy{false};
 std::atomic<bool> g_init_done{false};
 std::thread g_worker;
 
-void JoinFinishedOrStopWorker() noexcept {
-    if (g_worker.joinable()) {
-        g_worker.join();
+void JoinPreviousWorkerLocked() noexcept {
+    std::thread prev;
+    {
+        std::lock_guard<std::mutex> wlk(g_worker_mu);
+        prev = std::move(g_worker);
+    }
+    if (prev.joinable()) {
+        prev.join();
     }
 }
 
@@ -553,7 +559,7 @@ void RunDownloadWorker(bool relaunch_game) noexcept {
     std::vector<wchar_t> cmd_mut(cmd.begin(), cmd.end());
     cmd_mut.push_back(L'\0');
     if (!CreateProcessW(nullptr, cmd_mut.data(), nullptr, nullptr, FALSE,
-                        CREATE_NO_WINDOW | DETACHED_PROCESS, nullptr, nullptr, &si, &pi)) {
+                        CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
         std::lock_guard<std::mutex> lk(g_mu);
         g_snap.state = UpdateState::Failed;
         g_snap.error_ru = "Не удалось запустить updater.ps1.";
@@ -718,8 +724,15 @@ void UpdateConfig(const std::string& manifest_url, const std::string& skipped_ve
 }
 
 void Shutdown() noexcept {
-    g_stopping.store(true, std::memory_order_release);
-    JoinFinishedOrStopWorker();
+    std::thread prev;
+    {
+        std::lock_guard<std::mutex> wlk(g_worker_mu);
+        g_stopping.store(true, std::memory_order_release);
+        prev = std::move(g_worker);
+    }
+    if (prev.joinable()) {
+        prev.join();
+    }
 }
 
 void StartCheckAsync(bool force) noexcept {
@@ -730,8 +743,13 @@ void StartCheckAsync(bool force) noexcept {
         std::lock_guard<std::mutex> lk(g_mu);
         g_skipped_version.clear();
     }
-    JoinFinishedOrStopWorker();
+    JoinPreviousWorkerLocked();
     try {
+        std::lock_guard<std::mutex> wlk(g_worker_mu);
+        if (g_stopping.load(std::memory_order_acquire)) {
+            g_busy.store(false, std::memory_order_release);
+            return;
+        }
         g_worker = std::thread(&RunCheckWorker);
     } catch (...) {
         g_busy.store(false, std::memory_order_release);
@@ -742,8 +760,13 @@ void StartDownloadAndApplyAsync(bool relaunch_game) noexcept {
     if (!g_init_done.load(std::memory_order_acquire) || g_stopping.load(std::memory_order_acquire)) return;
     bool expected = false;
     if (!g_busy.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) return;
-    JoinFinishedOrStopWorker();
+    JoinPreviousWorkerLocked();
     try {
+        std::lock_guard<std::mutex> wlk(g_worker_mu);
+        if (g_stopping.load(std::memory_order_acquire)) {
+            g_busy.store(false, std::memory_order_release);
+            return;
+        }
         g_worker = std::thread(&RunDownloadWorker, relaunch_game);
     } catch (...) {
         g_busy.store(false, std::memory_order_release);
