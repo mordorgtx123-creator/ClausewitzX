@@ -165,6 +165,10 @@ bool RuntimeConfig::LoadFromPath(const std::wstring& path) {
     show_hud = root.GetBool("show_hud", false);
     toggle_hotkey = static_cast<uint32_t>(std::clamp<int64_t>(root.GetInt("toggle_hotkey", 0x2D), 0x08, 0xFE));
     enable_minidumps = root.GetBool("enable_minidumps", true);
+    auto_check_updates = root.GetBool("auto_check_updates", true);
+    updater_relaunch = root.GetBool("updater_relaunch", true);
+    update_manifest_url = root.GetString("update_manifest_url", "");
+    skipped_update_version = root.GetString("skipped_update_version", "");
     bench_recording = root.GetBool("bench_recording", false);
     allow_experimental = root.GetBool("allow_experimental",false); // only a literal JSON true can opt in
     enable_phase_profiler = root.GetBool("enable_phase_profiler", false);
@@ -216,6 +220,10 @@ bool RuntimeConfig::SaveToPath(const std::wstring& path) const {
     root.Set("show_hud", json::Value::MakeBool(show_hud));
     root.Set("toggle_hotkey", json::Value::MakeInt(static_cast<int64_t>(toggle_hotkey)));
     root.Set("enable_minidumps", json::Value::MakeBool(enable_minidumps));
+    root.Set("auto_check_updates", json::Value::MakeBool(auto_check_updates));
+    root.Set("updater_relaunch", json::Value::MakeBool(updater_relaunch));
+    root.Set("update_manifest_url", json::Value::MakeString(update_manifest_url));
+    root.Set("skipped_update_version", json::Value::MakeString(skipped_update_version));
     root.Set("bench_recording", json::Value::MakeBool(bench_recording));
     root.Set("allow_experimental",json::Value::MakeBool(allow_experimental));
     root.Set("enable_phase_profiler", json::Value::MakeBool(enable_phase_profiler));

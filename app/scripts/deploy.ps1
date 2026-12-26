@@ -287,6 +287,13 @@ if ($newVerHash -cne $srcVerHash -or $newCoreHash -cne $srcCoreHash) {
 $installedMarker = "clausewitzx-v1|$newVerHash|$newCoreHash|$newBakHash"
 [IO.File]::WriteAllText($MarkerPath, $installedMarker)
 
+# Copy updater.ps1 into %LOCALAPPDATA%\ClausewitzX so in-game updates work even after removing the extracted zip.
+$SrcUpdater = Join-Path $ScriptDir 'updater.ps1'
+if (Test-Path -LiteralPath $SrcUpdater -PathType Leaf) {
+    [void][IO.Directory]::CreateDirectory($DataRoot)
+    Copy-Item -LiteralPath $SrcUpdater -Destination (Join-Path $DataRoot 'updater.ps1') -Force
+}
+
 Write-Host "Installed: $DstVersion ($newVerHash)" -ForegroundColor Green
 Write-Host "Installed: $DstCore ($newCoreHash)" -ForegroundColor Green
 Write-Host "Logs/config/cache: $DataRoot" -ForegroundColor Cyan

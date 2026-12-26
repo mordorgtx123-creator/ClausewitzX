@@ -80,7 +80,7 @@
 - **ОС:** `Windows 10 Pro` (`10.0.19045`, Build `19045`)
 - **Диски:** `C:` = `Apacer AS350 128GB SSD` (ванильная HOI4) | `D:` = `WDC WD5000AAKX-001CA0 500GB HDD` (архивы и временная распаковка модов; время загрузки модов ограничено HDD)
 - **Версия игры:** `Operation Postern v1.20.2.0.25c1 (1ca0)` (`hoi4.exe` SHA-256 `7C0BE4EABF7DFF4B9F0196850587325668F383180AE27A6D50623CE307683ECF`, действительная подпись Paradox Interactive AB)
-- **Замеренная и текущая сборки:** таблицы выше сняты на DLL с SHA-256 `85C2E4D4DBF50D4C7C5FF2B1A9252313367ECF975DF249B8BB18C04DD9BBA41B` (до переименования в `ClausewitzX`). В той серии `dx11_hook.cpp` ставил обёртку на vtable DX11-контекста и в режиме `vanilla_bypass`, хотя сам фильтр был выключен (`active=0`, `0` пропусков, `0.00%`, `smart_vsync=0`, `vsync_skips=0`). В текущей сборке (`clausewitzx_core.dll`, SHA-256 `2AEB0DE8FC51A0210A0465EB7A5CA719742447A2E22C4A442F51FE00E4CD86AB`) это исправлено — в `vanilla_bypass` DX11 не перехватывается.
+- **Замеренная и текущая сборки:** таблицы выше сняты на DLL с SHA-256 `85C2E4D4DBF50D4C7C5FF2B1A9252313367ECF975DF249B8BB18C04DD9BBA41B` (до переименования в `ClausewitzX`). В той серии `dx11_hook.cpp` ставил обёртку на vtable DX11-контекста и в режиме `vanilla_bypass`, хотя сам фильтр был выключен (`active=0`, `0` пропусков, `0.00%`, `smart_vsync=0`, `vsync_skips=0`). В текущей сборке (`clausewitzx_core.dll`, SHA-256 `09344FD3F1DB842FB0CFA89C38143AFEC3CD02A7F603E82B1063A7417508C59E`) это исправлено — в `vanilla_bypass` DX11 не перехватывается.
 - **О режиме `vanilla_bypass`:** загрузчик остаётся в процессе только ради одинакового снятия CSV-замеров с выключенными оптимизациями.
 
 </details>
@@ -132,6 +132,26 @@ powershell -NoProfile -ExecutionPolicy Bypass -File app\scripts\deploy.ps1 -Chec
 - **`Insert`** или **`F8`** — открыть/скрыть меню (`Esc` — закрыть).
 - Пресеты: **Совместимый** (для сети), **Сбалансированный**, **Производительность** (по умолчанию для одиночной игры), **Ручная настройка** и **Без ускорений**.
 - После изменения стартовых модулей (`mimalloc` или `DirectorySnapshot`) перезапустите игру.
+- Раздел **«Обновления и кэш»** в меню:
+  - фоновая проверка новых версий через WinHTTP (не тормозит запуск игры);
+  - проверка совместимости с установленной версией HOI4 и раскрывающийся список изменений на **RU / EN**;
+  - проверка `SHA-256` перед заменой DLL через `updater.ps1` и очистка старого кэша (`sig_cache.bin`, `boot_cache\`, `updates\staging\`) без затрагивания `config.json`, логов и сохранений;
+  - кнопка **«Очистить кэш»** позволяет сбросить кэш в один клик.
+  - После создания репозитория на GitHub укажите `kDefaultManifestUrl` в `app/core/updater.h` (либо `update_manifest_url` в `config.json`): `https://github.com/<owner>/<repo>/releases/latest/download/manifest.json`.
+
+```json
+{
+  "version": "1.1.1",
+  "url": "https://github.com/<owner>/<repo>/releases/download/v1.1.1/ClausewitzX-v1.1.1.zip",
+  "release_page_url": "https://github.com/<owner>/<repo>/releases/tag/v1.1.1",
+  "sha256_version": "<64-символьный hex>",
+  "sha256_core": "<64-символьный hex>",
+  "hoi4_version": "1.20.*",
+  "clean_cache": true,
+  "notes_ru": "- Описание изменений на русском",
+  "notes_en": "- Release notes in English"
+}
+```
 
 ### Linux / Steam Deck (Proton)
 Добавьте в параметры запуска Steam:
@@ -165,7 +185,7 @@ cmake --build build
 - `app/sig/` — чтение PE, декодер x64 и 0-RVA-сканер сигнатур.
 - `app/modules/` — `mimalloc`, потоки/LPT, JIT триггеров, симуляция/снабжение/торговля, кэш загрузки и `DirectorySnapshot`, `zlib-ng`, кэш DX11, ускорение рендера, ограничение перерисовки UI и телеметрия.
 - `app/ui/` — хук DX11 и оверлей Dear ImGui.
-- `app/scripts/deploy.ps1` — скрипт установки, удаления и проверки версии.
+- `app/scripts/deploy.ps1`, `app/scripts/updater.ps1` — установка, удаление, проверка версии и безопасное обновление.
 
 ---
 

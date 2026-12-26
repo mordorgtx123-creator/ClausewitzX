@@ -80,7 +80,7 @@ Measured on `C:` SSD (`120438`) comparing unaccelerated **Vanilla**, **Clausewit
 - **OS:** `Windows 10 Pro` (`10.0.19045`, Build `19045`)
 - **Storage:** `C:` = `Apacer AS350 128GB SSD` (Vanilla HOI4) | `D:` = `WDC WD5000AAKX-001CA0 500GB HDD` (mod archives & temporary extraction; mod startup times are HDD-bound)
 - **Game build:** `Operation Postern v1.20.2.0.25c1 (1ca0)` (`hoi4.exe` SHA-256 `7C0BE4EABF7DFF4B9F0196850587325668F383180AE27A6D50623CE307683ECF`, valid Paradox Interactive AB signature)
-- **Measured vs current build:** The tables above were captured with DLL SHA-256 `85C2E4D4DBF50D4C7C5FF2B1A9252313367ECF975DF249B8BB18C04DD9BBA41B` (prior to renaming to `ClausewitzX`). In that batch, `dx11_hook.cpp` wrapped the DX11 context vtable during `vanilla_bypass`, although the filter stayed inactive (`active=0`, `0` skipped state calls, `0.00%`, `smart_vsync=0`, `vsync_skips=0`). The current release (`clausewitzx_core.dll`, SHA-256 `2AEB0DE8FC51A0210A0465EB7A5CA719742447A2E22C4A442F51FE00E4CD86AB`) fixes that gating so `vanilla_bypass` leaves DX11 unhooked as well.
+- **Measured vs current build:** The tables above were captured with DLL SHA-256 `85C2E4D4DBF50D4C7C5FF2B1A9252313367ECF975DF249B8BB18C04DD9BBA41B` (prior to renaming to `ClausewitzX`). In that batch, `dx11_hook.cpp` wrapped the DX11 context vtable during `vanilla_bypass`, although the filter stayed inactive (`active=0`, `0` skipped state calls, `0.00%`, `smart_vsync=0`, `vsync_skips=0`). The current release (`clausewitzx_core.dll`, SHA-256 `09344FD3F1DB842FB0CFA89C38143AFEC3CD02A7F603E82B1063A7417508C59E`) fixes that gating so `vanilla_bypass` leaves DX11 unhooked as well.
 - **Note on `vanilla_bypass`:** the loader stays loaded solely to record identical CSV timings and telemetry with optimization modules turned off.
 
 </details>
@@ -132,6 +132,26 @@ Settings, logs, caches, crash dumps, and CSV recordings live outside the game fo
 - **`Insert`** or **`F8`** — toggle the overlay (`Esc` closes it).
 - Presets: **Compatibility** (multiplayer), **Balanced**, **Performance** (default single-player), **Custom**, and **Bypass** (all optimizations off).
 - Restart the game after toggling startup-time modules (`mimalloc` or `DirectorySnapshot`).
+- **Updates & Cache** section in the overlay:
+  - checks for new releases in the background via WinHTTP (does not slow down boot);
+  - checks HOI4 version compatibility before updating and shows RU/EN release notes;
+  - verifies `SHA-256` hashes before replacing DLLs via `updater.ps1` and clears stale runtime cache (`sig_cache.bin`, `boot_cache\`, `updates\staging\`) while preserving `config.json`, logs, and saves;
+  - **Clear cache** button lets you reset runtime caches anytime without leaving the game.
+  - Set `kDefaultManifestUrl` in `app/core/updater.h` (or `update_manifest_url` in `config.json`) to `https://github.com/<owner>/<repo>/releases/latest/download/manifest.json` after creating your GitHub repository.
+
+```json
+{
+  "version": "1.1.1",
+  "url": "https://github.com/<owner>/<repo>/releases/download/v1.1.1/ClausewitzX-v1.1.1.zip",
+  "release_page_url": "https://github.com/<owner>/<repo>/releases/tag/v1.1.1",
+  "sha256_version": "<64-char hex>",
+  "sha256_core": "<64-char hex>",
+  "hoi4_version": "1.20.*",
+  "clean_cache": true,
+  "notes_ru": "- Описание изменений на русском",
+  "notes_en": "- Release notes in English"
+}
+```
 
 ### Linux / Steam Deck (Proton)
 Add to Steam launch options:
@@ -165,7 +185,7 @@ Baseline compiler flags strictly enforce x86-64 SSE2 (`-mno-avx -mno-avx2 -mno-a
 - `app/sig/` — PE reader, x64 decoder, and 0-RVA signature scanner.
 - `app/modules/` — `mimalloc`, threadpool/LPT, trigger JIT, simulation/supply/trade, boot cache & `DirectorySnapshot`, `zlib-ng`, DX11 state cache, render accel, UI throttling, and telemetry.
 - `app/ui/` — DX11 hook and ImGui overlay.
-- `app/scripts/deploy.ps1` — PowerShell installer, uninstaller, and diagnostics backend.
+- `app/scripts/deploy.ps1`, `app/scripts/updater.ps1` — PowerShell installer, uninstaller, diagnostics, and out-of-process updater.
 
 ---
 
