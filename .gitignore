@@ -1,0 +1,35 @@
+# Build outputs
+/build/
+/out/
+/cmake-build-*/
+*.obj
+*.o
+*.a
+*.lib
+*.pdb
+*.ilk
+*.exp
+*.dll
+*.exe
+
+# Local / internal files
+/docs/internal/
+
+# Logs, crash dumps, benchmark artifacts & backups
+*.log
+*.dmp
+*.mdmp
+*.csv
+*.bak
+*.tmp
+*.old
+.DS_Store
+Thumbs.db
+
+# IDE / editor state
+/.vscode/
+/.idea/
+/.vs/
+*.user
+*.suo
+*.swp
