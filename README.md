@@ -5,7 +5,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![HOI4](https://img.shields.io/badge/HOI4-1.20.x%20x64-blue)](#installation)
 [![Platform](https://img.shields.io/badge/Platform-Windows%20x64-0078D4)](#installation)
-[![CPU](https://img.shields.io/badge/CPU-x86--64%20SSE2%2B-brightgreen)](#build-from-source)
+[![CPU](https://img.shields.io/badge/CPU-x86--64%20SSE2%2B-brightgreen)](#build-from-source--for-developers)
 
 **ClausewitzX** is an open-source C++20 performance plugin for **Hearts of Iron IV** (`1.20.x`, Windows x64), licensed under **MIT**. It speeds up game and mod loading, reduces memory and CPU overhead, and smooths out gameplay — without modifying game or mod files, skipping simulation ticks, or changing save formats.
 
@@ -111,24 +111,63 @@ If startup fails under Wine/Proton, disable `safe_mimalloc_allocator` in `%LOCAL
 
 ---
 
-## Build from Source
+## Build from Source & For Developers
 
-Requires Windows x64, **CMake 3.22+**, **Ninja**, and **MinGW-w64 (C++20)** or **MSVC**.
+If you just want to play, grab the archive from **Releases** and run `install.cmd`. This section is for building ClausewitzX yourself or tweaking the code.
 
+### Requirements
+- Windows x64
+- **CMake 3.22+** and **Ninja**
+- **MinGW-w64** (GCC with C++20 support) or **Visual Studio 2019/2022** C++ Build Tools
+
+### Build
+
+With **MinGW-w64** (make sure its `bin` folder is in `PATH`):
 ```powershell
 cmake -S app -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build
 ```
 
-Output binaries: `build\version.dll` and `build\plugins\clausewitzx_core.dll`.
+With **MSVC** (from *x64 Native Tools Command Prompt*):
+```bat
+cmake -S app -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build
+```
+
+You get two files:
+- `build\version.dll` — lightweight proxy loader (forwards the 17 standard Windows exports and loads the core plugin outside Loader Lock)
+- `build\plugins\clausewitzx_core.dll` — the plugin itself
+
+After building, run `install.cmd` from the project root to copy both files into your game folder and verify checksums.
+
+### Project Structure
+```text
+install.cmd / uninstall.cmd   Windows installer wrappers (call deploy.ps1)
+app/
+├── proxy/                    version.dll loader
+├── core/                     config, JSON, EN/RU strings, logs, crash guard, updater
+├── sig/                      PE reader, x64 decoder, runtime signature scanner
+├── modules/                  allocator, threading, trigger JIT, sim/supply/trade,
+│                             boot cache, zlib-ng, DX11 filter, render/UI tweaks, telemetry
+├── ui/                       DX11 Present hook and ImGui overlay (Insert / F8)
+├── scripts/                  deploy.ps1 (install/check/uninstall) & updater.ps1
+└── third_party/              mimalloc, zlib-ng, MinHook, Dear ImGui
+```
+
+### Quick Notes If You Modify the Code
+- **Keep base code on SSE2.** Files outside the `*_kernels*` static libraries are compiled with `-mno-avx -mno-avx2 -mno-avx512f` so older CPUs don't crash with `SIGILL`. Anything using AVX2, AES-NI, or BMI1/BMI2 goes into its own `-fno-lto` kernel unit behind a `CPUID` check.
+- **Debugging.** All logs go to `%LOCALAPPDATA%\ClausewitzX\logs\` (`loader.log` and `clausewitzx.log`). Check `loader.log` first if the plugin doesn't appear in-game.
+- **In-game updates.** The plugin uses a single URL constant (`kDefaultManifestUrl`) in `app/core/updater.h`. Leave it empty to keep startup checks off, or point it to your release `manifest.json` (you can also override it per-PC via `"update_manifest_url"` in `config.json`).
+- **Packaging a release zip.** Put `version.dll`, `plugins\clausewitzx_core.dll`, `install.cmd`, `uninstall.cmd`, `app\scripts\deploy.ps1`, and `app\scripts\updater.ps1` in one archive — `install.cmd` works from both a source checkout and a release zip.
+- **Bug reports & PRs.** Please include your HOI4 version, CPU, mod list, and `%LOCALAPPDATA%\ClausewitzX\logs\clausewitzx.log` when reporting issues.
 
 ---
 
 ## License
 
-ClausewitzX is licensed under the **[MIT License](LICENSE)**.
+MIT — see [LICENSE](LICENSE).
 
-Third-party libraries:
+Bundled libraries:
 - [Microsoft mimalloc v2.1.9](app/third_party/mimalloc/LICENSE) (MIT)
 - [zlib-ng v2.2.4](app/third_party/zlib-ng/LICENSE.md) (zlib)
 - [MinHook v1.3.4](app/third_party/minhook/LICENSE.txt) (BSD 2-Clause)

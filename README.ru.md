@@ -5,7 +5,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![HOI4](https://img.shields.io/badge/HOI4-1.20.x%20x64-blue)](#установка)
 [![Platform](https://img.shields.io/badge/Platform-Windows%20x64-0078D4)](#установка)
-[![CPU](https://img.shields.io/badge/CPU-x86--64%20SSE2%2B-brightgreen)](#сборка-из-исходников)
+[![CPU](https://img.shields.io/badge/CPU-x86--64%20SSE2%2B-brightgreen)](#сборка-из-исходников-и-для-разработчиков)
 
 **ClausewitzX** — открытый C++20-плагин оптимизации для **Hearts of Iron IV** (`1.20.x`, Windows x64) под лицензией **MIT**. Ускоряет загрузку игры и модов, снижает нагрузку на процессор и память и делает игру плавнее — без правки файлов игры и модов, без пропуска тиков симуляции и без изменения формата сохранений.
 
@@ -111,24 +111,63 @@ WINEDLLOVERRIDES="version=n,b" %command%
 
 ---
 
-## Сборка из исходников
+## Сборка из исходников и для разработчиков
 
-Нужны Windows x64, **CMake 3.22+**, **Ninja** и **MinGW-w64 (C++20)** либо **MSVC**.
+Если нужно просто играть — скачайте архив из **Releases** и запустите `install.cmd`. Этот раздел для тех, кто хочет собрать плагин сам или поковыряться в коде.
 
+### Что понадобится
+- Windows x64
+- **CMake 3.22+** и **Ninja**
+- **MinGW-w64** (GCC с поддержкой C++20) или **Visual Studio 2019/2022** (C++ Build Tools)
+
+### Как собрать
+
+Через **MinGW-w64** (папка `bin` компилятора должна быть в `PATH`):
 ```powershell
 cmake -S app -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build
 ```
 
-Готовые файлы: `build\version.dll` и `build\plugins\clausewitzx_core.dll`.
+Через **MSVC** (из *x64 Native Tools Command Prompt*):
+```bat
+cmake -S app -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build
+```
+
+На выходе появятся два файла:
+- `build\version.dll` — компактный загрузчик (пробрасывает 17 стандартных экспортов системной DLL и запускает плагин вне Loader Lock)
+- `build\plugins\clausewitzx_core.dll` — сам плагин
+
+После сборки можно сразу запустить `install.cmd` из корня проекта — он сам скопирует оба файла в папку игры и проверит контрольные суммы.
+
+### Что где лежит
+```text
+install.cmd / uninstall.cmd   обёртки установки и удаления (вызывают deploy.ps1)
+app/
+├── proxy/                    загрузчик version.dll
+├── core/                     конфиг, JSON, строки EN/RU, логи, crash guard, автообновление
+├── sig/                      чтение PE, декодер x64, поиск сигнатур при запуске
+├── modules/                  аллокатор, потоки, JIT триггеров, симуляция/снабжение/торговля,
+│                             кэш загрузки, zlib-ng, фильтр DX11, рендер/UI, телеметрия
+├── ui/                       хук DX11 и меню на ImGui (Insert / F8)
+├── scripts/                  deploy.ps1 (установка/проверка/удаление) и updater.ps1
+└── third_party/              mimalloc, zlib-ng, MinHook, Dear ImGui
+```
+
+### Несколько правил, если будете править код
+- **Базовый код держим на SSE2.** Всё, что вне библиотек `*_kernels*`, собирается с `-mno-avx -mno-avx2 -mno-avx512f`, чтобы игра не падала на старых процессорах. Код под AVX2, AES-NI и BMI1/BMI2 выносим в отдельные `-fno-lto`-файлы и вызываем только после проверки `CPUID`.
+- **Где искать проблемы.** Логи пишутся в `%LOCALAPPDATA%\ClausewitzX\logs\` (`loader.log` и `clausewitzx.log`). Если меню вообще не появилось в игре — первым делом смотрите `loader.log`.
+- **Автообновление.** Адрес проверки задаётся одной строкой (`kDefaultManifestUrl`) в `app/core/updater.h`. Если оставить пустой, сеть при запуске не трогается. Для тестов адрес можно переопределить у себя через `"update_manifest_url"` в `config.json`.
+- **Сборка архива для Releases.** Сложите в один zip: `version.dll`, `plugins\clausewitzx_core.dll`, `install.cmd`, `uninstall.cmd`, `app\scripts\deploy.ps1` и `app\scripts\updater.ps1` — установщик работает одинаково и из папки исходников, и из распакованного архива.
+- **Багрепорты и правки.** При создании Issue приложите версию HOI4, процессор, список модов и `clausewitzx.log` из `%LOCALAPPDATA%\ClausewitzX\logs\`.
 
 ---
 
 ## Лицензия
 
-ClausewitzX распространяется под лицензией **[MIT License](LICENSE)**.
+MIT — см. [LICENSE](LICENSE).
 
-Используемые открытые библиотеки:
+Сторонние библиотеки:
 - [Microsoft mimalloc v2.1.9](app/third_party/mimalloc/LICENSE) (MIT)
 - [zlib-ng v2.2.4](app/third_party/zlib-ng/LICENSE.md) (zlib)
 - [MinHook v1.3.4](app/third_party/minhook/LICENSE.txt) (BSD 2-Clause)
