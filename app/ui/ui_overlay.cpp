@@ -8,6 +8,7 @@
 #include <string_view>
 #include "../core/i18n.h"
 #include "../core/storage.h"
+#include "../core/updater.h"
 #include "../modules/modules_registry.h"
 #include "../modules/telemetry/mod_telemetry.h"
 #include "../third_party/imgui/imgui.h"
@@ -648,6 +649,166 @@ void RenderLiveSummaryCard() {
     ImGui::PopStyleColor();
 }
 
+void RenderUpdatesAndCacheSection() {
+    if (!g_ctx.config) return;
+    static updater::CacheClearResult last_cache{};
+    static bool cache_cleared_msg = false;
+
+    const auto snap = updater::GetSnapshot();
+    const bool has_banner = (snap.state == updater::UpdateState::Checking ||
+                             snap.state == updater::UpdateState::UpdateAvailable ||
+                             snap.state == updater::UpdateState::Downloading ||
+                             snap.state == updater::UpdateState::Verifying ||
+                             snap.state == updater::UpdateState::LaunchingUpdater);
+    const ImGuiTreeNodeFlags flags = has_banner ? ImGuiTreeNodeFlags_DefaultOpen : 0;
+    if (!ImGui::CollapsingHeader(UiText("Обновления и кэш###upd-section", "Updates & Cache###upd-section"), flags)) {
+        return;
+    }
+
+    ImGui::Text("%s: v%s", UiText("Версия ClausewitzX", "ClausewitzX version"), snap.current_version.c_str());
+    if (!snap.current_hoi4_version.empty()) {
+        ImGui::SameLine();
+        ImGui::TextDisabled("|  HOI4: %s", snap.current_hoi4_version.c_str());
+    }
+
+    const bool is_ru = (i18n::GetLanguage() == i18n::Language::RU);
+    switch (snap.state) {
+        case updater::UpdateState::Checking:
+            ImGui::TextColored(ImVec4(0.85f, 0.85f, 0.45f, 1.0f), "%s",
+                               UiText("Проверка обновлений, пожалуйста, подождите...",
+                                      "Checking for updates, please wait..."));
+            break;
+        case updater::UpdateState::NotConfigured:
+            ImGui::TextDisabled("%s", UiText("Адрес обновлений не задан (update_manifest_url в config.json).",
+                                             "Update URL is not configured (update_manifest_url in config.json)."));
+            break;
+        case updater::UpdateState::UpToDate:
+            ImGui::TextColored(ImVec4(0.35f, 0.90f, 0.45f, 1.0f), "%s",
+                               UiText("Установлена последняя версия.", "You are on the latest version."));
+            break;
+        case updater::UpdateState::Skipped:
+            ImGui::TextDisabled(UiText("Версия v%s пропущена.", "Version v%s is skipped."), snap.manifest.version.c_str());
+            break;
+        case updater::UpdateState::UpdateAvailable: {
+            ImGui::TextColored(ImVec4(0.40f, 0.88f, 1.0f, 1.0f),
+                               UiText("Доступна версия v%s", "Update available: v%s"),
+                               snap.manifest.version.c_str());
+            if (!snap.manifest.hoi4_version.empty()) {
+                if (snap.hoi4_compat == updater::Hoi4Compat::Compatible) {
+                    ImGui::TextColored(ImVec4(0.35f, 0.90f, 0.45f, 1.0f),
+                                       UiText("Совместимо с HOI4 %s", "Compatible with HOI4 %s"),
+                                       snap.manifest.hoi4_version.c_str());
+                } else if (snap.hoi4_compat == updater::Hoi4Compat::Mismatch) {
+                    ImGui::TextColored(ImVec4(1.0f, 0.72f, 0.25f, 1.0f),
+                                       UiText("Внимание: обновление рассчитано на HOI4 %s (у вас %s).",
+                                              "Warning: update targets HOI4 %s (you have %s)."),
+                                       snap.manifest.hoi4_version.c_str(),
+                                       snap.current_hoi4_version.empty() ? "?" : snap.current_hoi4_version.c_str());
+                }
+            }
+            const std::string& notes = is_ru
+                ? (!snap.manifest.notes_ru.empty() ? snap.manifest.notes_ru : snap.manifest.notes_en)
+                : (!snap.manifest.notes_en.empty() ? snap.manifest.notes_en : snap.manifest.notes_ru);
+            if (!notes.empty() && ImGui::TreeNode(UiText("Список изменений", "Changelog"))) {
+                ImGui::TextWrapped("%s", notes.c_str());
+                ImGui::TreePop();
+            }
+            ImGui::Checkbox(UiText("Перезапустить игру после обновления", "Relaunch game after update"),
+                            &g_ctx.config->updater_relaunch);
+            if (ImGui::Button(UiText("Обновить и закрыть игру", "Update and close game"))) {
+                SaveConfig();
+                updater::StartDownloadAndApplyAsync(g_ctx.config->updater_relaunch);
+            }
+            ImGui::SameLine();
+            if (ImGui::Button(UiText("Пропустить версию", "Skip version"))) {
+                g_ctx.config->skipped_update_version = snap.manifest.version;
+                SaveConfig();
+                updater::UpdateConfig(g_ctx.config->update_manifest_url, g_ctx.config->skipped_update_version);
+                updater::StartCheckAsync(false);
+            }
+            if (!snap.manifest.release_page_url.empty() || !snap.manifest.download_url.empty()) {
+                ImGui::SameLine();
+                if (ImGui::Button(UiText("Открыть в браузере", "Open in browser"))) {
+                    updater::OpenReleasePageInBrowser();
+                }
+            }
+            break;
+        }
+        case updater::UpdateState::Downloading: {
+            const float frac = snap.total_bytes > 0
+                ? static_cast<float>(snap.downloaded_bytes) / static_cast<float>(snap.total_bytes)
+                : 0.0f;
+            char prog[96]{};
+            if (snap.total_bytes > 0) {
+                std::snprintf(prog, sizeof(prog), "%.2f / %.2f MB",
+                              static_cast<double>(snap.downloaded_bytes) / (1024.0 * 1024.0),
+                              static_cast<double>(snap.total_bytes) / (1024.0 * 1024.0));
+            } else {
+                std::snprintf(prog, sizeof(prog), "%.2f MB",
+                              static_cast<double>(snap.downloaded_bytes) / (1024.0 * 1024.0));
+            }
+            ImGui::TextUnformatted(UiText("Загрузка обновления...", "Downloading update..."));
+            ImGui::ProgressBar(frac, ImVec2(-1.0f, 18.0f), prog);
+            break;
+        }
+        case updater::UpdateState::Verifying:
+            ImGui::TextUnformatted(UiText("Проверка контрольной суммы SHA-256...", "Verifying SHA-256 checksum..."));
+            break;
+        case updater::UpdateState::LaunchingUpdater:
+            ImGui::TextColored(ImVec4(0.35f, 0.90f, 0.45f, 1.0f), "%s",
+                               UiText("Запуск установщика обновления, игра закрывается...",
+                                      "Launching updater, closing the game..."));
+            break;
+        case updater::UpdateState::Failed:
+            ImGui::TextColored(ImVec4(1.0f, 0.55f, 0.30f, 1.0f), "%s",
+                               is_ru ? snap.error_ru.c_str() : snap.error_en.c_str());
+            if (!snap.manifest.release_page_url.empty()) {
+                ImGui::SameLine();
+                if (ImGui::SmallButton(UiText("Открыть в браузере", "Open in browser"))) {
+                    updater::OpenReleasePageInBrowser();
+                }
+            }
+            break;
+        case updater::UpdateState::Idle:
+            break;
+    }
+
+    const bool busy = (snap.state == updater::UpdateState::Checking ||
+                       snap.state == updater::UpdateState::Downloading ||
+                       snap.state == updater::UpdateState::Verifying ||
+                       snap.state == updater::UpdateState::LaunchingUpdater);
+    ImGui::BeginDisabled(busy);
+    if (ImGui::Button(UiText("Проверить сейчас", "Check now"))) {
+        g_ctx.config->skipped_update_version.clear();
+        SaveConfig();
+        updater::UpdateConfig(g_ctx.config->update_manifest_url, "");
+        updater::StartCheckAsync(true);
+    }
+    ImGui::EndDisabled();
+    ImGui::SameLine();
+    if (ImGui::Checkbox(UiText("Проверять при запуске", "Check on startup"), &g_ctx.config->auto_check_updates)) {
+        SaveConfig();
+    }
+    ImGui::SameLine();
+    if (ImGui::Button(UiText("Очистить кэш", "Clear cache"))) {
+        last_cache = updater::ClearRuntimeCache();
+        cache_cleared_msg = true;
+    }
+    if (cache_cleared_msg) {
+        if (last_cache.ok) {
+            ImGui::TextColored(ImVec4(0.35f, 0.90f, 0.45f, 1.0f),
+                               UiText("Кэш очищен: %llu файлов (%.1f КБ). Изменение применится при следующем запуске.",
+                                      "Cache cleared: %llu files (%.1f KB). Takes effect on next launch."),
+                               static_cast<unsigned long long>(last_cache.files_removed),
+                               static_cast<double>(last_cache.bytes_freed) / 1024.0);
+        } else {
+            ImGui::TextColored(ImVec4(1.0f, 0.65f, 0.25f, 1.0f), "%s",
+                               UiText("Часть файлов кэша не удалось удалить (заняты).",
+                                      "Some cache files could not be removed (in use)."));
+        }
+    }
+}
+
 void RenderMainDashboard() {
     using i18n::TextKey;
     ImGui::SetNextWindowSize(ImVec2(880.0f, 720.0f), ImGuiCond_FirstUseEver);
@@ -920,6 +1081,8 @@ void RenderMainDashboard() {
     }
 
     RenderLivePanel();
+
+    RenderUpdatesAndCacheSection();
 
     // Fallback click-outside close when game screen detector isn't active
     if (!modules::IsInMainMenu() &&

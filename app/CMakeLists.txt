@@ -156,6 +156,7 @@ add_library(turbo_core_lib STATIC
     core/json_mini.cpp
     core/i18n.cpp
     core/config.cpp
+    core/updater.cpp
     core/auto_repair.cpp core/phase_profiler.cpp core/auto_tuner.cpp core/scratch_arena.cpp core/jit_arena.cpp core/xray_diag.cpp
     hw/cpu_runtime.cpp
     modules/supply_visit_filter.cpp modules/trade_offer_index.cpp modules/monthly_delta_batch.cpp
@@ -196,7 +197,7 @@ target_link_libraries(turbo_core_lib PUBLIC
     mimalloc_static
     zlibstatic
     minhook_static
-    bcrypt version dxgi shell32 advapi32 psapi
+    bcrypt version winhttp dxgi shell32 advapi32 psapi
 )
 
 # ==============================================================================

@@ -3,6 +3,7 @@
 #endif
 #include <windows.h>
 #include "config.h"
+#include "updater.h"
 #include "auto_repair.h"
 #include "phase_profiler.h"
 #include "auto_tuner.h"
@@ -831,6 +832,10 @@ void InitCoreInternal() {
         turbo::log::Warn(std::string("Crash Guard previous exit: ") + cg_state.last_crash_reason);
     }
 
+    // Start non-blocking background update check (does not delay game boot).
+    turbo::updater::Initialize(exe_path, g_cfg.update_manifest_url,
+                               g_cfg.skipped_update_version, g_cfg.auto_check_updates);
+
     // Start non-blocking background HW & mod scan immediately
     g_hw_scanner.StartAsyncWithCpu(startup_cpu,g_pe.Identity().file_version, g_pe.Identity().sha256_hex,
                             false, turbo::storage::GetHwProfilePath());
@@ -872,7 +877,10 @@ void InitCoreInternal() {
             if (g_shutting_down.load(std::memory_order_acquire)) return;
             Sleep(100);
         }
-        if(g_crash_guard.MarkStable())turbo::log::Info("Crash Guard: 45s stability window passed - session marked clean.");
+        if(g_crash_guard.MarkStable()){
+            turbo::log::Info("Crash Guard: 45s stability window passed - session marked clean.");
+            turbo::updater::MarkCurrentBootHealthy();
+        }
         else turbo::log::Warn("Crash Guard: stability window elapsed; clean state was NOT saved.");
     });
 
@@ -888,6 +896,7 @@ void ShutdownCoreInternal() {
     {std::lock_guard completed(g_guard_publish_mu);} // drain an already-entered publisher
     const bool guard_persisted=DrainGuardSave(true);
     turbo::tune::Global().Stop();
+    turbo::updater::Shutdown();
     if (g_stabilize_thread.joinable()) g_stabilize_thread.join();
     g_hw_scanner.Wait();
     turbo::ui::ShutdownDx11Hook();

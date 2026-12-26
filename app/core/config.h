@@ -88,6 +88,10 @@ struct RuntimeConfig {
     bool show_hud = false; // 0 idle ImGui draws by default; toggle in F8 anytime
     uint32_t toggle_hotkey = 0x2D; // VK_INSERT
     bool enable_minidumps = true;
+    bool auto_check_updates = true;
+    bool updater_relaunch = true;
+    std::string update_manifest_url;
+    std::string skipped_update_version;
     bool bench_recording = false;
     // CSV timings remain enabled in a lean run. Existing recordings retain diagnostics.
     bool BenchDiagnostics() const noexcept {
