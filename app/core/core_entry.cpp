@@ -16,6 +16,7 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include "process_lifetime.h"
 #include <filesystem>
 #include <mutex>
 #include <numeric>
@@ -53,13 +54,16 @@ turbo::RuntimeConfig g_cfg;
 turbo::RuntimeConfig g_recorded_workload;bool g_recorded_workload_valid=false; // cold owner-thread snapshot only
 turbo::ModuleRegistry g_registry;
 turbo::CrashGuard g_crash_guard;
-turbo::hw::HardwareScanner g_hw_scanner;
+turbo::ProcessLifetime<turbo::hw::HardwareScanner> scanner_storage;
+auto& g_hw_scanner = scanner_storage.get();
 turbo::sig::PeView g_pe;
 turbo::sig::Hoi4Signatures g_sigs;
 
 std::atomic<bool> g_initialized{false};
 std::atomic<bool> g_shutting_down{false};
-std::thread g_stabilize_thread;
+turbo::ProcessLifetime<std::thread> timer_storage;
+auto& g_stabilize_thread = timer_storage.get();
+bool g_render_hooks_attempted = false;
 uintptr_t g_hoi4_base = 0;
 bool g_baseline_dirty = false; // a baseline must start before any optimization was even attempted
 
@@ -591,6 +595,13 @@ void SyncModulesAndCrashGuard(const char* phase) {
     turbo::modules::SetDx11StateCacheCounting(g_cfg.BenchDiagnostics() || g_cfg.XrayDiagEnabled());
     const bool want_r2d_cull = !safe_fallback && (g_cfg.preset != turbo::PresetMode::VanillaBypass) &&
         (g_cfg.module_overrides.count("sub_render_2d_cull") == 0u || g_cfg.module_overrides.at("sub_render_2d_cull"));
+    // Only startup or an explicit reapply may install hooks after a guard reset.
+    if (!safe_fallback && !g_cfg.startup_protection_unavailable && !g_render_hooks_attempted) {
+        g_render_hooks_attempted = true;
+        turbo::modules::InitRenderAccelHooks(g_hoi4_base, g_pe, g_sigs, g_cfg.RenderAccelEnabled());
+        if (!turbo::modules::InstallMainMenuObserver(g_hoi4_base, g_sigs))
+            turbo::log::Warn("Main menu observer unavailable; use Insert or F8.");
+    }
     turbo::modules::SetRenderAccelEnabled(!safe_fallback && g_cfg.RenderAccelEnabled());
     turbo::modules::SetRender2dCullEnabled(want_r2d_cull);
 
@@ -754,6 +765,10 @@ void PollGuard(){
 }
 
 void InitCoreInternal() {
+    // Detours and worker callbacks must remain mapped for the host lifetime.
+    HMODULE pinned = nullptr;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                            reinterpret_cast<LPCWSTR>(&InitCoreInternal), &pinned)) return;
     bool expected = false;
     if (!g_initialized.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
         return;
@@ -849,9 +864,6 @@ void InitCoreInternal() {
     if (g_cfg.XrayDiagEnabled()) {
         turbo::xray::InitRuntimeHooks(g_hoi4_base, g_pe, g_sigs);
     }
-    if (!cg_state.safe_fallback_active) {
-        turbo::modules::InitRenderAccelHooks(g_hoi4_base, g_pe, g_sigs, g_cfg.RenderAccelEnabled());
-    }
     SyncModulesAndCrashGuard("init");
 
     // Bind & install DX11 Dear ImGui overlay
@@ -872,14 +884,18 @@ void InitCoreInternal() {
     }
 
     // 45-second stabilization timer marks Crash Guard clean automatically
-    g_stabilize_thread = std::thread([]() {
+    const bool recovery_boot = cg_state.safe_fallback_active || g_cfg.startup_protection_unavailable ||
+                               g_crash_guard.HadCrashOnPreviousLaunch();
+    g_stabilize_thread = std::thread([recovery_boot]() {
         for (int i = 0; i < 450; ++i) {
             if (g_shutting_down.load(std::memory_order_acquire)) return;
             Sleep(100);
         }
         if(g_crash_guard.MarkStable()){
             turbo::log::Info("Crash Guard: 45s stability window passed - session marked clean.");
-            turbo::updater::MarkCurrentBootHealthy();
+            if (!recovery_boot && !g_crash_guard.IsSafeFallbackActive() &&
+                !g_shutting_down.load(std::memory_order_acquire))
+                turbo::updater::MarkCurrentBootHealthy();
         }
         else turbo::log::Warn("Crash Guard: stability window elapsed; clean state was NOT saved.");
     });
@@ -889,7 +905,7 @@ void InitCoreInternal() {
 
 void ShutdownCoreInternal() {
     if (!g_initialized.load(std::memory_order_acquire)) return;
-    g_shutting_down.store(true, std::memory_order_release);
+    if (g_shutting_down.exchange(true, std::memory_order_acq_rel)) return;
     LogHitCounters("shutdown");
     turbo::xray::DumpReport("shutdown");
     turbo::modules::BindGuardDayObserver(nullptr);
@@ -924,11 +940,12 @@ __declspec(dllexport) void __cdecl ClausewitzX_Shutdown() {
 }
 }
 
-BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved) {
+BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID) {
     if (reason == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(hinst);
-    } else if (reason == DLL_PROCESS_DETACH && reserved == nullptr) {
-        ShutdownCoreInternal();
+    } else if (reason == DLL_PROCESS_DETACH) {
+        // Do not acquire locks, flush files or wait for workers in DllMain.
+        g_shutting_down.store(true, std::memory_order_release);
     }
     return TRUE;
 }

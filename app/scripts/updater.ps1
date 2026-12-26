@@ -1,22 +1,24 @@
-<#
+﻿<#
 .SYNOPSIS
     Safe out-of-process updater for ClausewitzX.
 .DESCRIPTION
     Waits for hoi4.exe to exit, validates the archive against path traversal (Zip Slip),
     verifies SHA-256 hashes of BOTH DLLs before touching the game directory,
     keeps a one-step rollback backup in %LOCALAPPDATA%\ClausewitzX\updates\backup\,
-    replaces version.dll and plugins\clausewitzx_core.dll atomically with rollback on error,
+    replaces version.dll and plugins\clausewitzx_core.dll with verified rollback on error,
     optionally clears stale runtime caches (never config.json/logs/saves),
     and optionally relaunches hoi4.exe inside GameDir.
 #>
-[CmdletBinding()]
+[CmdletBinding(DefaultParameterSetName='Update')]
 param(
+    [Parameter(Mandatory = $true, ParameterSetName='Library')][switch]$LibraryOnly,
     [int]$WaitPid = 0,
-    [Parameter(Mandatory = $true)][string]$ZipPath,
+    [Parameter(Mandatory = $true, ParameterSetName='Update')][string]$ZipPath,
     [Parameter(Mandatory = $true)][string]$GameDir,
     [Parameter(Mandatory = $true)][string]$DataRoot,
-    [Parameter(Mandatory = $true)][string]$ExpectedVersionSha,
-    [Parameter(Mandatory = $true)][string]$ExpectedCoreSha,
+    [Parameter(Mandatory = $true, ParameterSetName='Update')][string]$ExpectedVersionSha,
+    [Parameter(Mandatory = $true, ParameterSetName='Update')][string]$ExpectedCoreSha,
+    [string]$ExpectedZipSha = '',
     [switch]$CleanCache,
     [string]$RelaunchExe = ''
 )
@@ -24,13 +26,10 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
-$logDir  = Join-Path $DataRoot 'logs'
-[void][IO.Directory]::CreateDirectory($logDir)
-$logFile = Join-Path $logDir 'updater.log'
-
-function Write-UpdLog([string]$msg) {
-    $line = '[{0}] {1}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss.fff'), $msg
-    Add-Content -LiteralPath $logFile -Value $line -Encoding UTF8 -ErrorAction SilentlyContinue
+# The host can inherit a PowerShell 7 module path while launching Windows PowerShell.
+if ($PSVersionTable.PSEdition -eq 'Desktop') {
+    Import-Module "$PSHOME\Modules\Microsoft.PowerShell.Utility" -Scope Local
+    Import-Module "$PSHOME\Modules\Microsoft.PowerShell.Archive" -Scope Local
 }
 
 function Sha256Upper([string]$file) {
@@ -45,6 +44,129 @@ function Assert-NoReparse([string]$path) {
             throw "Refusing reparse point/symlink: $path"
         }
     }
+}
+
+# Publish one fully written file on the destination volume. The independent
+# transaction snapshot remains available until all files have been checked.
+function Publish-VerifiedFile([string]$source, [string]$target, [string]$hash, [int]$attempts) {
+    $temp = "$target.cx-$([guid]::NewGuid().ToString('N'))"
+    try {
+        [IO.File]::Copy($source, $temp, $false)
+        if ((Sha256Upper $temp) -cne $hash) { throw "Staged hash mismatch: $target" }
+        for ($n = 1; $n -le $attempts; $n++) {
+            try {
+                if ([IO.File]::Exists($target)) {
+                    [IO.File]::Replace($temp, $target, "$temp.old")
+                } else {
+                    [IO.File]::Move($temp, $target)
+                }
+                break
+            } catch [IO.IOException] {
+                if ($n -eq $attempts -or -not [IO.File]::Exists($temp)) { throw }
+                Start-Sleep -Milliseconds 500
+            }
+        }
+        if ((Sha256Upper $target) -cne $hash) { throw "Installed hash mismatch: $target" }
+    } finally {
+        Remove-Item -LiteralPath $temp,"$temp.old" -Force -ErrorAction SilentlyContinue
+    }
+}
+
+function Install-ClausewitzFiles {
+    param([string]$LoaderSource, [string]$CoreSource, [string]$LoaderHash, [string]$CoreHash,
+          [switch]$ForeignLoader, [switch]$KeepBackup, [switch]$ReplaceLegacy)
+    $plugins = Join-Path $GameDir 'plugins'
+    $loaderPath = Join-Path $GameDir 'version.dll'
+    $backupPath = Join-Path $GameDir 'version.dll.bak'
+    $corePath = Join-Path $plugins 'clausewitzx_core.dll'
+    $markerPath = Join-Path $plugins '.clausewitzx_installed'
+    $stateDir = if ($KeepBackup) { 'updates\backup' } else { 'updates\transactions' }
+    $work = Join-Path $DataRoot $stateDir
+    foreach ($dir in @($GameDir, $plugins, $DataRoot, (Join-Path $DataRoot 'updates'), $work)) {
+        Assert-NoReparse $dir
+    }
+    [void][IO.Directory]::CreateDirectory($plugins)
+    $snapshot = Join-Path $work ([guid]::NewGuid().ToString('N'))
+    [void][IO.Directory]::CreateDirectory($snapshot)
+    $targets = @($loaderPath, $corePath, $markerPath)
+    if ($ForeignLoader) { $targets += $backupPath }
+    if ($ReplaceLegacy) {
+        $targets += (Join-Path $plugins 'hoi4_turbo_core.dll'), (Join-Path $plugins '.hoi4_turbo_installed')
+    }
+    $original = @{}
+    $saved = @{}
+    $attempts = if ($KeepBackup) { 40 } else { 1 }
+    $discard = $true
+    try {
+        foreach ($target in $targets) {
+            Assert-NoReparse $target
+            if (Test-Path -LiteralPath $target -PathType Container) { throw "File expected: $target" }
+            $original[$target] = Sha256Upper $target
+            if ($original[$target]) {
+                $saved[$target] = Join-Path $snapshot ([IO.Path]::GetFileName($target))
+                [IO.File]::Copy($target, $saved[$target], $false)
+                if ((Sha256Upper $saved[$target]) -cne $original[$target]) { throw "Snapshot mismatch: $target" }
+            }
+        }
+        if ($ForeignLoader -and $original[$backupPath]) { throw 'Backup already exists.' }
+        $backupHash = if ($ForeignLoader) { $original[$loaderPath] } else { Sha256Upper $backupPath }
+        $newMarker = Join-Path $snapshot 'new.marker'
+        [IO.File]::WriteAllText($newMarker, "clausewitzx-v1|$LoaderHash|$CoreHash|$backupHash")
+        $markerHash = Sha256Upper $newMarker
+        try {
+            if ($ForeignLoader) {
+                Publish-VerifiedFile $saved[$loaderPath] $backupPath $backupHash 1
+            }
+            Publish-VerifiedFile $LoaderSource $loaderPath $LoaderHash $attempts
+            Publish-VerifiedFile $CoreSource $corePath $CoreHash $attempts
+            Publish-VerifiedFile $newMarker $markerPath $markerHash 1
+            if ($ReplaceLegacy) {
+                Remove-Item -LiteralPath (Join-Path $plugins 'hoi4_turbo_core.dll') -Force
+                Remove-Item -LiteralPath (Join-Path $plugins '.hoi4_turbo_installed') -Force
+            }
+            if ($KeepBackup) {
+                [IO.File]::Move($newMarker, (Join-Path $snapshot 'committed.marker'))
+                $discard = $false
+            }
+        } catch {
+            $cause = $_.Exception.Message
+            $errors = @()
+            foreach ($target in $targets) {
+                try {
+                    if ((Sha256Upper $target) -ceq $original[$target]) { continue }
+                    if ($original[$target]) {
+                        Publish-VerifiedFile $saved[$target] $target $original[$target] 1
+                    } else {
+                        Remove-Item -LiteralPath $target -Force
+                    }
+                    if ((Sha256Upper $target) -cne $original[$target]) { throw "Rollback mismatch: $target" }
+                } catch { $errors += $_.Exception.Message }
+            }
+            if ($errors.Count) {
+                $discard = $false
+                throw "Install failed ($cause). Rollback FAILED. Backup: $snapshot. $($errors -join ' / ')"
+            }
+            throw "Install failed ($cause). Rollback verified."
+        }
+    } finally {
+        if ($discard) {
+            # Only known files in this transaction's private directory.
+            foreach ($file in $saved.Values) { Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue }
+            Remove-Item -LiteralPath (Join-Path $snapshot 'new.marker') -Force -ErrorAction SilentlyContinue
+            try { [IO.Directory]::Delete($snapshot, $false) } catch { }
+        }
+    }
+}
+
+if ($LibraryOnly) { return }
+
+$logDir  = Join-Path $DataRoot 'logs'
+[void][IO.Directory]::CreateDirectory($logDir)
+$logFile = Join-Path $logDir 'updater.log'
+
+function Write-UpdLog([string]$msg) {
+    $line = '[{0}] {1}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss.fff'), $msg
+    Add-Content -LiteralPath $logFile -Value $line -Encoding UTF8 -ErrorAction SilentlyContinue
 }
 
 try {
@@ -68,6 +190,16 @@ try {
 
     if (-not (Test-Path -LiteralPath $ZipPath -PathType Leaf)) {
         throw "Update archive missing: $ZipPath"
+    }
+    if ($ExpectedZipSha) {
+        $expZip = $ExpectedZipSha.Trim().ToUpperInvariant()
+        if ($expZip -cnotmatch '^[A-F0-9]{64}$') {
+            throw 'Invalid expected zip SHA-256 hash format.'
+        }
+        $gotZipSha = Sha256Upper $ZipPath
+        if ($gotZipSha -cne $expZip) {
+            throw "Update archive SHA-256 mismatch (expected $expZip, got $gotZipSha)."
+        }
     }
 
     $dstVer     = Join-Path $GameDir 'version.dll'
@@ -124,46 +256,8 @@ try {
         throw "clausewitzx_core.dll SHA-256 mismatch (expected $expCore, got $gotCoreSha)."
     }
 
-    # Keep a one-step backup of the previous working DLL pair.
-    $backupDir = Join-Path $DataRoot 'updates\backup'
-    if (Test-Path -LiteralPath $backupDir) {
-        Remove-Item -LiteralPath $backupDir -Recurse -Force
-    }
-    [void][IO.Directory]::CreateDirectory($backupDir)
-    $hadOldVer  = Test-Path -LiteralPath $dstVer -PathType Leaf
-    $hadOldCore = Test-Path -LiteralPath $dstCore -PathType Leaf
-    if ($hadOldVer)  { Copy-Item -LiteralPath $dstVer  -Destination (Join-Path $backupDir 'version.dll') -Force }
-    if ($hadOldCore) { Copy-Item -LiteralPath $dstCore -Destination (Join-Path $backupDir 'clausewitzx_core.dll') -Force }
-
-    # Replace DLLs with brief retry and automatic rollback on partial failure.
-    [void][IO.Directory]::CreateDirectory($dstPlugins)
-    $copied = $false
-    for ($i = 0; $i -lt 40; $i++) {
-        try {
-            Copy-Item -LiteralPath $newVer.FullName  -Destination $dstVer  -Force
-            Copy-Item -LiteralPath $newCore.FullName -Destination $dstCore -Force
-            $copied = $true
-            break
-        } catch {
-            Start-Sleep -Milliseconds 500
-        }
-    }
-    if (-not $copied) {
-        if ($hadOldVer)  { Copy-Item -LiteralPath (Join-Path $backupDir 'version.dll') -Destination $dstVer -Force -ErrorAction SilentlyContinue }
-        if ($hadOldCore) { Copy-Item -LiteralPath (Join-Path $backupDir 'clausewitzx_core.dll') -Destination $dstCore -Force -ErrorAction SilentlyContinue }
-        throw 'Could not replace DLL files (locked by another process or antivirus). Rolled back.'
-    }
-
-    # Also refresh installed updater.ps1 if included in the archive.
-    $candUpd = Join-Path $extractDir 'app\scripts\updater.ps1'
-    $newUpd  = if (Test-Path -LiteralPath $candUpd -PathType Leaf) { Get-Item -LiteralPath $candUpd } else { Get-ChildItem -LiteralPath $extractDir -Recurse -Filter 'updater.ps1' -File | Select-Object -First 1 }
-    if ($newUpd) {
-        Copy-Item -LiteralPath $newUpd.FullName -Destination (Join-Path $DataRoot 'updater.ps1') -Force -ErrorAction SilentlyContinue
-    }
-
-    $bakSha = Sha256Upper $dstBak
-    $marker = "clausewitzx-v1|$(Sha256Upper $dstVer)|$(Sha256Upper $dstCore)|$bakSha"
-    [IO.File]::WriteAllText($dstMarker, $marker)
+    Install-ClausewitzFiles -LoaderSource $newVer.FullName -CoreSource $newCore.FullName `
+        -LoaderHash $expVer -CoreHash $expCore -KeepBackup
 
     if ($CleanCache) {
         $sigCache = Join-Path $DataRoot 'cache\sig_cache.bin'

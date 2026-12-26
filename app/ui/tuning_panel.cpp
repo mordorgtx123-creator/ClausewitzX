@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "tuning_panel.h"
+#include "../core/process_lifetime.h"
 #include "../core/auto_tuner.h"
 #include "../core/config.h"
 #include "../modules/modules_registry.h"
@@ -107,7 +108,7 @@ public:
         if(t.joinable()) t.join();
     }
 };
-StatusReader& reader() {static StatusReader r;return r;}
+StatusReader& reader() {static ProcessLifetime<StatusReader> r;return r.get();}
 bool active(std::string_view s) {return s=="running" || s=="warming" || s=="starting" || s=="preparing";}
 bool done(std::string_view s) {return s=="completed" || s=="done" || s=="complete" || s=="finished";}
 const char* state_label(const std::string& state) {

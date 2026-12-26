@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "auto_tuner.h"
+#include "process_lifetime.h"
 #include "auto_repair.h"
 #include "json_mini.h"
 #include <algorithm>
@@ -208,7 +209,7 @@ void AutoTuner::Run(std::filesystem::path path,unsigned seconds) noexcept{
         Publish(s,out);
     }catch(...){try{Status s;s.state="failed";s.summary="CPU worker error; no settings changed";Publish(s,disk.published?out:nullptr);}catch(...){}}
 }
-AutoTuner& Global() noexcept{static AutoTuner instance;return instance;}
+AutoTuner& Global() noexcept{static ProcessLifetime<AutoTuner> instance;return instance.get();}
 
 const char* CampaignProfileName(CampaignProfile p) noexcept {
     switch (p) {

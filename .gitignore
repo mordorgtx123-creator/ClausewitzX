@@ -23,6 +23,10 @@
 *.bak
 *.tmp
 *.old
+*.pem
+*.key
+*.priv
+*_private.*
 .DS_Store
 Thumbs.db
 

@@ -791,10 +791,12 @@ void RenderUpdatesAndCacheSection() {
         SaveConfig();
     }
     ImGui::SameLine();
+    ImGui::BeginDisabled(busy);
     if (ImGui::Button(UiText("Очистить кэш", "Clear cache"))) {
         last_cache = updater::ClearRuntimeCache();
         cache_cleared_msg = true;
     }
+    ImGui::EndDisabled();
     if (cache_cleared_msg) {
         if (last_cache.ok) {
             ImGui::TextColored(ImVec4(0.35f, 0.90f, 0.45f, 1.0f),
@@ -1202,7 +1204,7 @@ void UpdateAutoShowState() {
     if (in_menu && !g_prev_in_menu && !g_auto_shown_once) {
         SetOverlayVisible(true);
         g_auto_shown_once = true;
-    } else if (!in_menu && g_prev_in_menu) {
+    } else if (!in_menu && g_prev_in_menu && g_ctx.config->first_run_completed) {
         SetOverlayVisible(false);
     }
     g_prev_in_menu = in_menu;

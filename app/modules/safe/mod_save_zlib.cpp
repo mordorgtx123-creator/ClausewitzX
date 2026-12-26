@@ -17,6 +17,7 @@
 #include <vector>
 #endif
 #include "../../core/perf_counters.h"
+#include "../../core/process_lifetime.h"
 #include "mod_save_vfs_v2.inl"
 #include "mod_boot_cache.h"
 #include <zlib-ng.h>
@@ -199,7 +200,8 @@ perf::Counter     g_boot_buf_boosted{};
 perf::Counter     g_boot_buf_bytes{};
 perf::Counter     g_boot_buf_clamped{};
 perf::Counter     g_boot_buf_saved_bytes{};
-AsyncFileWritePipeline g_async_writer{};
+ProcessLifetime<AsyncFileWritePipeline> writer_storage;
+auto& g_async_writer = writer_storage.get();
 
 // Win32 KERNEL32 IAT hooks on hoi4.exe ONLY (never touches system DLLs!).
 // Eliminates ~1.27M failed boot CreateFileW / GetFileAttributesExW syscalls.

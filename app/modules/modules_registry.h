@@ -20,6 +20,7 @@ void NotifyHourlyTickTiming(double hour_ms, double day_ms, bool is_midnight) noe
 uint64_t GetHourlyTickCount() noexcept;
 bool IsInHourlyTick() noexcept;
 bool IsSpeed5Active() noexcept;
+bool InstallMainMenuObserver(uintptr_t base, const sig::Hoi4Signatures& sigs);
 bool IsInMainMenu() noexcept;
 void NotifyPresentFrame(double frame_ms) noexcept;
 bool IsIdle3dSkipActive() noexcept;

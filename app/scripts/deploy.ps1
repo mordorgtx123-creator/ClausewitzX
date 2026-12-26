@@ -18,26 +18,30 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
+# The host can inherit a PowerShell 7 module path while launching Windows PowerShell.
+if ($PSVersionTable.PSEdition -eq 'Desktop') {
+    Import-Module "$PSHOME\Modules\Microsoft.PowerShell.Utility" -Scope Local
+    Import-Module "$PSHOME\Modules\Microsoft.PowerShell.Security" -Scope Local
+}
+
 # Tested reference build (0-RVA signatures adapt dynamically to other 1.20.x x64 builds).
 $TestedVersionLabel = 'Operation Postern v1.20.2.0.25c1 (1ca0)'
 $TestedExeSha256    = '7C0BE4EABF7DFF4B9F0196850587325668F383180AE27A6D50623CE307683ECF'
 
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
-$RepoRoot  = if (Test-Path -LiteralPath (Join-Path $ScriptDir '..\..\app\CMakeLists.txt')) {
-    (Resolve-Path (Join-Path $ScriptDir '..\..')).Path
-} else {
-    $ScriptDir
+# A release has app\scripts but no CMakeLists. A flat package has scripts beside the DLLs.
+$RepoRoot = $ScriptDir
+if ((Split-Path $ScriptDir -Leaf) -eq 'scripts' -and
+    (Split-Path (Split-Path $ScriptDir -Parent) -Leaf) -eq 'app') {
+    $RepoRoot = Split-Path (Split-Path $ScriptDir -Parent) -Parent
 }
-
-# Support both source-tree builds (build\) and packaged release archives (files beside script).
-if (Test-Path -LiteralPath (Join-Path $RepoRoot 'build\plugins\clausewitzx_core.dll') -PathType Leaf) {
-    $BinRoot = Join-Path $RepoRoot 'build'
-} elseif (Test-Path -LiteralPath (Join-Path $ScriptDir 'plugins\clausewitzx_core.dll') -PathType Leaf) {
-    $BinRoot = $ScriptDir
-} elseif (Test-Path -LiteralPath (Join-Path $RepoRoot 'plugins\clausewitzx_core.dll') -PathType Leaf) {
-    $BinRoot = $RepoRoot
-} else {
-    $BinRoot = Join-Path $RepoRoot 'build'
+$BinRoot = Join-Path $RepoRoot 'build'
+foreach ($candidate in @($BinRoot, $RepoRoot, $ScriptDir)) {
+    if ((Test-Path -LiteralPath (Join-Path $candidate 'version.dll') -PathType Leaf) -and
+        (Test-Path -LiteralPath (Join-Path $candidate 'plugins\clausewitzx_core.dll') -PathType Leaf)) {
+        $BinRoot = $candidate
+        break
+    }
 }
 
 $SrcVersionDll = Join-Path $BinRoot 'version.dll'
@@ -104,7 +108,7 @@ if (-not $GameDir) {
         }
     }
 }
-$GameDir = $GameDir.Trim().Trim('"').TrimEnd('\', '/')
+$GameDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($GameDir.Trim().Trim('"'))
 
 $ExePath          = Join-Path $GameDir 'hoi4.exe'
 $LauncherSettings = Join-Path $GameDir 'launcher-settings.json'
@@ -232,7 +236,18 @@ if ((ExistingHash $DstVersion) -cne $loader -or
 }
 
 if ($Uninstall) {
-    foreach ($f in @($DstCore, $MarkerPath, $LegacyCore, $LegacyMarker, $DstVersion)) {
+    $toRemove = New-Object System.Collections.Generic.List[string]
+    if ($owned) {
+        $toRemove.Add($DstCore)
+        $toRemove.Add($MarkerPath)
+        $toRemove.Add($DstVersion)
+    }
+    if ($ownedLeg) {
+        $toRemove.Add($LegacyCore)
+        $toRemove.Add($LegacyMarker)
+        if (-not $owned) { $toRemove.Add($DstVersion) }
+    }
+    foreach ($f in ($toRemove | Select-Object -Unique)) {
         if (Test-Path -LiteralPath $f -PathType Leaf) {
             Remove-Item -LiteralPath $f -Force
             Write-Host "Removed: $f"
@@ -245,10 +260,6 @@ if ($Uninstall) {
     if ((Test-Path -LiteralPath $DstPlugins -PathType Container) -and
         ((Get-ChildItem -LiteralPath $DstPlugins -Force | Measure-Object).Count -eq 0)) {
         Remove-Item -LiteralPath $DstPlugins -Force
-    }
-    $installedUpd = Join-Path $DataRoot 'updater.ps1'
-    if (Test-Path -LiteralPath $installedUpd -PathType Leaf) {
-        Remove-Item -LiteralPath $installedUpd -Force -ErrorAction SilentlyContinue
     }
     Write-Host "Uninstall complete. User settings/logs retained at: $DataRoot" -ForegroundColor Green
     exit 0
@@ -263,42 +274,19 @@ if (-not (Test-Path -LiteralPath $SrcVersionDll -PathType Leaf) -or
 $srcVerHash  = ExistingHash $SrcVersionDll
 $srcCoreHash = ExistingHash $SrcCoreDll
 
-if ($existingForeign -and -not (Test-Path -LiteralPath $DstBak -PathType Leaf)) {
-    [IO.File]::Copy($DstVersion, $DstBak, $false)
-    if ((ExistingHash $DstBak) -cne $loader) {
-        throw 'Backup hash mismatch. Existing version.dll retained.'
-    }
-    Write-Host "Backed up third-party version.dll -> $DstBak" -ForegroundColor Yellow
+if ($ownedLeg -and -not $owned -and ($marked -or $core)) {
+    throw 'Untracked current installation conflicts with legacy upgrade. Files retained.'
 }
-
-[void][IO.Directory]::CreateDirectory($DstPlugins)
-if ($ownedLeg) {
-    Remove-Item -LiteralPath $LegacyCore -Force -ErrorAction SilentlyContinue
-    Remove-Item -LiteralPath $LegacyMarker -Force -ErrorAction SilentlyContinue
-    Write-Host 'Replaced previous hoi4_turbo_core.dll installation.' -ForegroundColor Yellow
-}
-
-Copy-Item -LiteralPath $SrcVersionDll -Destination $DstVersion -Force
-Copy-Item -LiteralPath $SrcCoreDll    -Destination $DstCore    -Force
-
-$newVerHash  = ExistingHash $DstVersion
-$newCoreHash = ExistingHash $DstCore
-$newBakHash  = ExistingHash $DstBak
-if ($newVerHash -cne $srcVerHash -or $newCoreHash -cne $srcCoreHash) {
-    throw 'Post-copy SHA-256 verification failed! Check disk space and antivirus exclusions.'
-}
-
-$installedMarker = "clausewitzx-v1|$newVerHash|$newCoreHash|$newBakHash"
-[IO.File]::WriteAllText($MarkerPath, $installedMarker)
-
-# Copy updater.ps1 into %LOCALAPPDATA%\ClausewitzX so in-game updates work even after removing the extracted zip.
 $SrcUpdater = Join-Path $ScriptDir 'updater.ps1'
-if (Test-Path -LiteralPath $SrcUpdater -PathType Leaf) {
-    [void][IO.Directory]::CreateDirectory($DataRoot)
-    Copy-Item -LiteralPath $SrcUpdater -Destination (Join-Path $DataRoot 'updater.ps1') -Force
+if (-not (Test-Path -LiteralPath $SrcUpdater -PathType Leaf)) {
+    throw 'updater.ps1 is missing. Extract the complete release before installing.'
 }
+# The same verified file transaction is used by both entry points.
+. $SrcUpdater -LibraryOnly -GameDir $GameDir -DataRoot $DataRoot
+Install-ClausewitzFiles -LoaderSource $SrcVersionDll -CoreSource $SrcCoreDll `
+    -LoaderHash $srcVerHash -CoreHash $srcCoreHash -ForeignLoader:$existingForeign -ReplaceLegacy:$ownedLeg
 
-Write-Host "Installed: $DstVersion ($newVerHash)" -ForegroundColor Green
-Write-Host "Installed: $DstCore ($newCoreHash)" -ForegroundColor Green
+Write-Host "Installed: $DstVersion ($srcVerHash)" -ForegroundColor Green
+Write-Host "Installed: $DstCore ($srcCoreHash)" -ForegroundColor Green
 Write-Host "Logs/config/cache: $DataRoot" -ForegroundColor Cyan
 Write-Host 'Done! Launch Hearts of Iron IV and press Insert or F8 in-game to open ClausewitzX.' -ForegroundColor Green

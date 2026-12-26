@@ -156,6 +156,8 @@ app/
 - **Keep base code on SSE2.** Files outside the `*_kernels*` static libraries are compiled with `-mno-avx -mno-avx2 -mno-avx512f` so older CPUs don't crash with `SIGILL`. Anything using AVX2, AES-NI, or BMI1/BMI2 goes into its own `-fno-lto` kernel unit behind a `CPUID` check.
 - **Debugging.** All logs go to `%LOCALAPPDATA%\ClausewitzX\logs\` (`loader.log` and `clausewitzx.log`). Check `loader.log` first if the plugin doesn't appear in-game.
 - **In-game updates.** The plugin uses a single URL constant (`kDefaultManifestUrl`) in `app/core/updater.h`. Leave it empty to keep startup checks off, or point it to your release `manifest.json` (you can also override it per-PC via `"update_manifest_url"` in `config.json`).
+- Applying an update requires `version`, `url`, `sha256_zip`, `sha256_version` and `sha256_core` in the manifest. Rebuild the core after changing `updater.ps1` because the DLL embeds its own copy. If the game stays open for 60 seconds the update is cancelled. See `logs\updater.log` for details.
+- Failed installs verify restoration of both DLLs and the installation marker. Update backups remain in `%LOCALAPPDATA%\ClausewitzX\updates\backup` until a successful boot outside recovery mode. Run `powershell -NoProfile -ExecutionPolicy Bypass -File tests\deploy.ps1` to test installation using temporary files.
 - **Packaging a release zip.** Put `version.dll`, `plugins\clausewitzx_core.dll`, `install.cmd`, `uninstall.cmd`, `app\scripts\deploy.ps1`, and `app\scripts\updater.ps1` in one archive — `install.cmd` works from both a source checkout and a release zip.
 - **Bug reports & PRs.** Please include your HOI4 version, CPU, mod list, and `%LOCALAPPDATA%\ClausewitzX\logs\clausewitzx.log` when reporting issues.
 

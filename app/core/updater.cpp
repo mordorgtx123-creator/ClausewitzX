@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: MIT
 #include "updater.h"
+#include "updater_pubkey.h"
+#include "process_lifetime.h"
+#include "updater_script.h"
 #include "json_mini.h"
 #include "logger.h"
 #include "storage.h"
@@ -19,6 +22,7 @@
 #include <atomic>
 #include <cctype>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <mutex>
 #include <thread>
@@ -29,6 +33,8 @@ namespace turbo::updater {
 namespace {
 
 constexpr DWORD kMaxManifestBytes = 256u * 1024u;
+constexpr DWORD kMaxSignatureBytes = 256u;
+constexpr size_t kEcdsaP256SigBytes = 64u;
 constexpr DWORD kMaxPackageBytes  = 64u * 1024u * 1024u;
 constexpr DWORD kHttpTimeoutMs    = 4000u;
 
@@ -41,7 +47,8 @@ std::string g_skipped_version;
 std::atomic<bool> g_stopping{false};
 std::atomic<bool> g_busy{false};
 std::atomic<bool> g_init_done{false};
-std::thread g_worker;
+ProcessLifetime<std::thread> worker_storage;
+auto& g_worker = worker_storage.get();
 
 void JoinPreviousWorkerLocked() noexcept {
     std::thread prev;
@@ -75,20 +82,20 @@ bool IsHexSha256(const std::string& s) noexcept {
     return true;
 }
 
-std::string ComputeSha256Hex(const uint8_t* data, size_t size) {
+bool ComputeSha256Bytes(const uint8_t* data, size_t size, uint8_t out_digest[32]) noexcept {
     BCRYPT_ALG_HANDLE alg = nullptr;
     BCRYPT_HASH_HANDLE hash = nullptr;
-    if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, nullptr, 0) != 0) return {};
+    if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, nullptr, 0) != 0) return false;
     DWORD obj_len = 0, cb = 0;
     if (BCryptGetProperty(alg, BCRYPT_OBJECT_LENGTH, reinterpret_cast<PUCHAR>(&obj_len), sizeof(obj_len), &cb, 0) != 0 ||
         obj_len == 0) {
         BCryptCloseAlgorithmProvider(alg, 0);
-        return {};
+        return false;
     }
     std::vector<uint8_t> obj(obj_len);
     if (BCryptCreateHash(alg, &hash, obj.data(), obj_len, nullptr, 0, 0) != 0) {
         BCryptCloseAlgorithmProvider(alg, 0);
-        return {};
+        return false;
     }
     size_t pos = 0;
     bool ok = true;
@@ -100,11 +107,15 @@ std::string ComputeSha256Hex(const uint8_t* data, size_t size) {
         }
         pos += chunk;
     }
-    uint8_t digest[32]{};
-    if (ok) ok = (BCryptFinishHash(hash, digest, sizeof(digest), 0) == 0);
+    if (ok) ok = (BCryptFinishHash(hash, out_digest, 32, 0) == 0);
     BCryptDestroyHash(hash);
     BCryptCloseAlgorithmProvider(alg, 0);
-    if (!ok) return {};
+    return ok;
+}
+
+std::string ComputeSha256Hex(const uint8_t* data, size_t size) {
+    uint8_t digest[32]{};
+    if (!ComputeSha256Bytes(data, size, digest)) return {};
     static constexpr char kHex[] = "0123456789ABCDEF";
     std::string out(64, '0');
     for (size_t i = 0; i < 32; ++i) {
@@ -112,6 +123,42 @@ std::string ComputeSha256Hex(const uint8_t* data, size_t size) {
         out[i * 2 + 1] = kHex[digest[i] & 0xFu];
     }
     return out;
+}
+
+std::string BuildSignatureUrl(const std::string& manifest_url) {
+    const size_t qpos = manifest_url.find_first_of("?#");
+    if (qpos == std::string::npos) return manifest_url + ".sig";
+    return manifest_url.substr(0, qpos) + ".sig" + manifest_url.substr(qpos);
+}
+
+bool VerifyManifestSignature(const std::vector<uint8_t>& manifest_bytes,
+                             const std::vector<uint8_t>& sig_bytes) noexcept {
+    if (sig_bytes.size() != kEcdsaP256SigBytes) return false;
+    uint8_t digest[32]{};
+    if (!ComputeSha256Bytes(manifest_bytes.data(), manifest_bytes.size(), digest)) return false;
+
+    uint8_t pub_blob[sizeof(BCRYPT_ECCKEY_BLOB) + sizeof(kManifestPubKeyXY)]{};
+    BCRYPT_ECCKEY_BLOB hdr{};
+    hdr.dwMagic = BCRYPT_ECDSA_PUBLIC_P256_MAGIC;
+    hdr.cbKey = 32;
+    std::memcpy(pub_blob, &hdr, sizeof(hdr));
+    std::memcpy(pub_blob + sizeof(hdr), kManifestPubKeyXY, sizeof(kManifestPubKeyXY));
+
+    BCRYPT_ALG_HANDLE alg = nullptr;
+    if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_ECDSA_P256_ALGORITHM, nullptr, 0) != 0) return false;
+    BCRYPT_KEY_HANDLE key = nullptr;
+    const LONG import_st = BCryptImportKeyPair(
+        alg, nullptr, BCRYPT_ECCPUBLIC_BLOB, &key, pub_blob, sizeof(pub_blob), 0);
+    bool ok = false;
+    if (import_st == 0 && key) {
+        ok = (BCryptVerifySignature(
+                  key, nullptr, digest, sizeof(digest),
+                  const_cast<PUCHAR>(sig_bytes.data()),
+                  static_cast<ULONG>(sig_bytes.size()), 0) == 0);
+        BCryptDestroyKey(key);
+    }
+    BCryptCloseAlgorithmProvider(alg, 0);
+    return ok;
 }
 
 std::string ReadLauncherHoi4Version(const std::wstring& game_dir) {
@@ -414,6 +461,30 @@ void RunCheckWorker() noexcept {
         return;
     }
 
+    if (kRequireManifestSignature) {
+        const std::string sig_url = BuildSignatureUrl(url);
+        std::vector<uint8_t> sig_body;
+        std::string sig_err_ru, sig_err_en;
+        if (!HttpGetBytes(sig_url, kMaxSignatureBytes, false, sig_body, sig_err_ru, sig_err_en)) {
+            log::Warn(std::string("[UPDATER] Signature fetch failed: ") + sig_err_en);
+            std::lock_guard<std::mutex> lk(g_mu);
+            g_snap.state = UpdateState::Failed;
+            g_snap.error_ru = "Не удалось загрузить цифровую подпись manifest.json.sig.";
+            g_snap.error_en = "Failed to download manifest.json.sig digital signature.";
+            g_busy.store(false, std::memory_order_release);
+            return;
+        }
+        if (!VerifyManifestSignature(body, sig_body)) {
+            log::Warn("[UPDATER] Manifest ECDSA P-256 signature verification FAILED.");
+            std::lock_guard<std::mutex> lk(g_mu);
+            g_snap.state = UpdateState::Failed;
+            g_snap.error_ru = "Неверная цифровая подпись manifest.json.";
+            g_snap.error_en = "Invalid manifest.json digital signature.";
+            g_busy.store(false, std::memory_order_release);
+            return;
+        }
+    }
+
     UpdateManifest mf{};
     const std::string text(reinterpret_cast<const char*>(body.data()), body.size());
     if (!ParseManifest(text, mf, err_ru, err_en)) {
@@ -441,11 +512,12 @@ void RunCheckWorker() noexcept {
         }
     }
     char line[256]{};
-    std::snprintf(line, sizeof(line), "[UPDATER] Check ok: current=%s remote=%s cmp=%d hoi4=%s target=%s compat=%u",
+    std::snprintf(line, sizeof(line), "[UPDATER] Check ok: current=%s remote=%s cmp=%d hoi4=%s target=%s compat=%u sig=%s",
                   kCurrentVersion, mf.version.c_str(), cmp,
                   cur_hoi4.empty() ? "unknown" : cur_hoi4.c_str(),
                   mf.hoi4_version.empty() ? "any" : mf.hoi4_version.c_str(),
-                  static_cast<unsigned>(compat));
+                  static_cast<unsigned>(compat),
+                  kRequireManifestSignature ? "ok" : "off");
     log::Info(line);
     g_busy.store(false, std::memory_order_release);
 }
@@ -473,11 +545,11 @@ void RunDownloadWorker(bool relaunch_game) noexcept {
         g_busy.store(false, std::memory_order_release);
         return;
     }
-    if (mf.sha256_version.empty() || mf.sha256_core.empty()) {
+    if (mf.sha256_zip.empty() || mf.sha256_version.empty() || mf.sha256_core.empty()) {
         std::lock_guard<std::mutex> lk(g_mu);
         g_snap.state = UpdateState::Failed;
-        g_snap.error_ru = "В manifest.json отсутствуют SHA-256 хеши DLL.";
-        g_snap.error_en = "manifest.json is missing DLL SHA-256 hashes.";
+        g_snap.error_ru = "В manifest.json отсутствуют обязательные SHA-256 хеши (архива и обеих DLL).";
+        g_snap.error_en = "manifest.json is missing required SHA-256 hashes (archive and both DLLs).";
         g_busy.store(false, std::memory_order_release);
         return;
     }
@@ -497,7 +569,7 @@ void RunDownloadWorker(bool relaunch_game) noexcept {
         std::lock_guard<std::mutex> lk(g_mu);
         g_snap.state = UpdateState::Verifying;
     }
-    if (!mf.sha256_zip.empty()) {
+    {
         const std::string got = ToLowerAscii(ComputeSha256Hex(pkg.data(), pkg.size()));
         if (got != mf.sha256_zip) {
             log::Warn("[UPDATER] Zip SHA-256 mismatch.");
@@ -524,26 +596,28 @@ void RunDownloadWorker(bool relaunch_game) noexcept {
         return;
     }
 
-    // Locate installed updater.ps1.
-    std::wstring script_path = root + L"\\updater.ps1";
-    if (GetFileAttributesW(script_path.c_str()) == INVALID_FILE_ATTRIBUTES) {
-        script_path = game_dir + L"\\plugins\\updater.ps1";
-    }
-    if (GetFileAttributesW(script_path.c_str()) == INVALID_FILE_ATTRIBUTES) {
+    // A previous release may have installed a helper with different arguments.
+    const std::wstring script_path = staging + L"\\updater.ps1";
+    if (!storage::WriteFileAtomicW(script_path, kUpdaterScript, sizeof(kUpdaterScript))) {
         std::lock_guard<std::mutex> lk(g_mu);
         g_snap.state = UpdateState::Failed;
-        g_snap.error_ru = "Не найден скрипт updater.ps1. Скачайте релиз вручную.";
-        g_snap.error_en = "updater.ps1 not found. Download the release manually.";
+        g_snap.error_ru = "Не удалось записать скрипт обновления.";
+        g_snap.error_en = "Could not write the bundled update script.";
         g_busy.store(false, std::memory_order_release);
         return;
     }
 
-    std::wstring cmd = L"powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File ";
+    wchar_t system_dir[MAX_PATH]{};
+    const UINT n = GetSystemDirectoryW(system_dir, MAX_PATH);
+    const auto shell = n && n < MAX_PATH
+        ? std::wstring(system_dir) + L"\\WindowsPowerShell\\v1.0\\powershell.exe" : std::wstring{};
+    std::wstring cmd = QuotePsArg(shell) + L" -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File ";
     cmd += QuotePsArg(script_path);
     cmd += L" -WaitPid " + std::to_wstring(GetCurrentProcessId());
     cmd += L" -ZipPath " + QuotePsArg(zip_path);
     cmd += L" -GameDir " + QuotePsArg(game_dir);
     cmd += L" -DataRoot " + QuotePsArg(root);
+    cmd += L" -ExpectedZipSha " + storage::Utf8ToWide(mf.sha256_zip);
     cmd += L" -ExpectedVersionSha " + storage::Utf8ToWide(mf.sha256_version);
     cmd += L" -ExpectedCoreSha " + storage::Utf8ToWide(mf.sha256_core);
     if (mf.clean_cache) cmd += L" -CleanCache";
@@ -558,7 +632,7 @@ void RunDownloadWorker(bool relaunch_game) noexcept {
     PROCESS_INFORMATION pi{};
     std::vector<wchar_t> cmd_mut(cmd.begin(), cmd.end());
     cmd_mut.push_back(L'\0');
-    if (!CreateProcessW(nullptr, cmd_mut.data(), nullptr, nullptr, FALSE,
+    if (shell.empty() || !CreateProcessW(shell.c_str(), cmd_mut.data(), nullptr, nullptr, FALSE,
                         CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
         std::lock_guard<std::mutex> lk(g_mu);
         g_snap.state = UpdateState::Failed;
@@ -568,14 +642,12 @@ void RunDownloadWorker(bool relaunch_game) noexcept {
         return;
     }
     CloseHandle(pi.hThread);
-    CloseHandle(pi.hProcess);
 
     {
         std::lock_guard<std::mutex> lk(g_mu);
         g_snap.state = UpdateState::LaunchingUpdater;
     }
     log::Info("[UPDATER] Launched external updater.ps1; closing game cleanly.");
-    g_busy.store(false, std::memory_order_release);
 
     // Ask the game's main window to close gracefully.
     struct FindWndCtx { DWORD pid; HWND hwnd; } fctx{GetCurrentProcessId(), nullptr};
@@ -589,9 +661,21 @@ void RunDownloadWorker(bool relaunch_game) noexcept {
         }
         return TRUE;
     }, reinterpret_cast<LPARAM>(&fctx));
-    if (fctx.hwnd) {
+    // The helper waits for this process to exit. If the user cancels exit or
+    // the helper fails, release the UI instead of leaving it in LaunchingUpdater.
+    DWORD wait = WAIT_TIMEOUT;
+    if (WaitForSingleObject(pi.hProcess, 250) == WAIT_TIMEOUT && fctx.hwnd)
         PostMessageW(fctx.hwnd, WM_CLOSE, 0, 0);
+    while (!g_stopping.load(std::memory_order_acquire) &&
+           (wait = WaitForSingleObject(pi.hProcess, 200)) == WAIT_TIMEOUT) {}
+    CloseHandle(pi.hProcess);
+    if (wait != WAIT_TIMEOUT) {
+        std::lock_guard<std::mutex> lk(g_mu);
+        g_snap.state = UpdateState::Failed;
+        g_snap.error_ru = "Обновление прервано. Проверьте logs/updater.log и повторите попытку.";
+        g_snap.error_en = "Update interrupted. Check logs/updater.log and try again.";
     }
+    g_busy.store(false, std::memory_order_release);
 }
 
 void RemoveFileSafe(const std::filesystem::path& p, CacheClearResult& res) noexcept {
@@ -801,7 +885,12 @@ CacheClearResult ClearRuntimeCache() noexcept {
     const std::filesystem::path root(storage::GetRootDir());
     RemoveFileSafe(root / L"cache" / L"sig_cache.bin", res);
     ClearDirectoryContents(root / L"boot_cache", res);
-    ClearDirectoryContents(root / L"updates" / L"staging", res);
+    // Never delete staging archive while an update download/verify/launch is active.
+    const bool update_in_flight = g_busy.load(std::memory_order_acquire) ||
+                                  GetSnapshot().state == UpdateState::LaunchingUpdater;
+    if (!update_in_flight) {
+        ClearDirectoryContents(root / L"updates" / L"staging", res);
+    }
     char line[160]{};
     std::snprintf(line, sizeof(line), "[CACHE] Cleared runtime cache: files=%llu bytes=%llu ok=%d",
                   static_cast<unsigned long long>(res.files_removed),
@@ -814,9 +903,31 @@ CacheClearResult ClearRuntimeCache() noexcept {
 void MarkCurrentBootHealthy() noexcept {
     std::error_code ec;
     const std::filesystem::path backup = std::filesystem::path(storage::GetRootDir()) / L"updates" / L"backup";
-    if (std::filesystem::exists(backup, ec)) {
-        std::filesystem::remove_all(backup, ec);
-        if (!ec) log::Info("[UPDATER] Cleaned previous-version backup after healthy startup.");
+    // Failed rollbacks and unrelated backups never get a commit record.
+    // Retire only the transaction for the installation that actually booted.
+    std::wstring game;
+    {
+        std::lock_guard<std::mutex> lock(g_mu);
+        game = g_game_dir;
+    }
+    std::string installed;
+    if (game.empty() || !storage::ReadFileBytesW(game + L"\\plugins\\.clausewitzx_installed", installed) ||
+        !installed.starts_with("clausewitzx-v1|")) return;
+    for (std::filesystem::directory_iterator it(backup, ec), end; !ec && it != end; it.increment(ec)) {
+        const auto& dir = it->path();
+        const auto id = dir.filename().wstring();
+        if (id.size() != 32 || id.find_first_not_of(L"0123456789abcdef") != std::wstring::npos) continue;
+        const DWORD attrs = GetFileAttributesW(dir.c_str());
+        if (attrs == INVALID_FILE_ATTRIBUTES || !(attrs & FILE_ATTRIBUTE_DIRECTORY) ||
+            (attrs & FILE_ATTRIBUTE_REPARSE_POINT)) continue;
+        std::string committed;
+        if (!storage::ReadFileBytesW((dir / L"committed.marker").wstring(), committed) ||
+            committed != installed) continue;
+        for (const auto* file : {L"version.dll", L"clausewitzx_core.dll", L".clausewitzx_installed", L"committed.marker"}) {
+            std::filesystem::remove(dir / file, ec);
+            if (ec) return;
+        }
+        if (std::filesystem::remove(dir, ec)) log::Info("[UPDATER] Retired verified update backup.");
     }
 }
 

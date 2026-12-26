@@ -217,8 +217,9 @@ public:
                              cfg.allow_experimental && cfg.ShouldModuleBeEnabled(desc_);
         g_minor_ai_stride.store(cfg.minor_ai_stride_hours >= 2u ? cfg.minor_ai_stride_hours : 1u,
                                 std::memory_order_relaxed);
-        g_minor_ai_observe_only.store(cfg.ExperimentalSubhookEnabled(desc_, "sub_minor_ai_observe_only", false),
-                                      std::memory_order_relaxed);
+        // Fail-closed: subject/overlord/guarantee flags and stable country ID do not yet have
+        // verified 0-RVA probes, so never defer updates by raw heap address.
+        g_minor_ai_observe_only.store(true, std::memory_order_relaxed);
         g_minor_ai_active.store(enabled, std::memory_order_release);
     }
 

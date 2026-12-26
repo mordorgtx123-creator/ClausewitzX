@@ -139,8 +139,8 @@ struct RuntimeConfig {
     // DX11 redundant immediate-context state-call filter: ON by default in Safe/Balanced/Turbo/Custom
     // (100% MP-Safe / Zero-OOS, 0 dropped 3D frames), strictly OFF in VanillaBypass.
     bool Dx11StateCacheEnabled() const noexcept;
-    // Smart VSync (SyncInterval=0 in windowed/borderless or ALLOW_TEARING): opt-in only
-    // via sub_dx11_smart_vsync (default OFF on all presets so CPU-bound PCs keep clean pacing).
+    // Smart VSync (SyncInterval=0 in windowed/borderless or ALLOW_TEARING):
+    // ON by default in Balanced/Turbo, OFF in Safe/VanillaBypass; overrideable via sub_dx11_smart_vsync.
     bool Dx11SmartVsyncEnabled() const noexcept;
     // Safe 3D render acceleration (gmap_sub_15 + offscreen entity/particle stride, 0 dropped frames):
     // ON by default in Balanced/Turbo, OFF in Safe/VanillaBypass.

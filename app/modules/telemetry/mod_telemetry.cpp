@@ -1031,6 +1031,7 @@ void __fastcall DetourMonthlyTick(void* game_state) {
 }
 
 std::atomic<bool> g_in_hourly_tick{false};
+std::atomic<bool> g_first_hour_done{false};
 
 struct HourlyTickGuard {
     HourlyTickGuard() noexcept { g_in_hourly_tick.store(true, std::memory_order_release); }
@@ -1080,7 +1081,8 @@ void __fastcall DetourHourlyTick(void* game_state) {
     }
     if(capture && !g_profile_claimed){g_profile_slot=prof.ClaimWorker(me);g_profile_claimed=true;}
     BumpTriggerEpoch(); // authoritative hourly epoch boundary for script/trigger/sim caches
-    if (g_hourly_calls_total.load(std::memory_order_relaxed) == 0u) {
+    if (!g_first_hour_done.load(std::memory_order_relaxed) &&
+        !g_first_hour_done.exchange(true, std::memory_order_acq_rel)) {
         NotifyDirSnapshotSimStarted();
         SealBootBumpArena();
         xray::MarkFirstHourlyTick(static_cast<uint32_t>(me));

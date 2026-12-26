@@ -189,6 +189,13 @@ add_library(turbo_core_lib STATIC
     modules/telemetry/step0_diag.cpp
 )
 target_include_directories(turbo_core_lib PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+# Ship exactly the PowerShell protocol this core expects, including for DLL-only installs.
+set(updater_source "${CMAKE_CURRENT_SOURCE_DIR}/scripts/updater.ps1")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${updater_source}")
+file(READ "${updater_source}" updater_hex HEX)
+string(REGEX REPLACE "(..)" "0x\\1," updater_bytes "${updater_hex}")
+configure_file(core/updater_script.h.in generated/updater_script.h @ONLY)
+set_property(SOURCE core/updater.cpp APPEND PROPERTY INCLUDE_DIRECTORIES "${CMAKE_CURRENT_BINARY_DIR}/generated")
 target_link_libraries(turbo_core_lib PUBLIC
     turbo_baseline_opts
     turbo_hw_crypto_kernels

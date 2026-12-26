@@ -211,7 +211,10 @@ public:
                 set_status(ModuleStatus::InitFailed, "ScriptedWindowManager hook failed");
                 return false;
             }
-            hooks::ApplyQueuedHooks();
+            if (!hooks::ApplyQueuedHooks()) {
+                set_status(ModuleStatus::InitFailed, "ScriptedWindowManager hook activation failed");
+                return false;
+            }
         }
         if (ctx.cfg) apply_runtime_config(*ctx.cfg, ctx.hw);
         else g_bg_active.store(true, std::memory_order_release);

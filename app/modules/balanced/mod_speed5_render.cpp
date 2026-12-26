@@ -295,12 +295,6 @@ public:
             set_status(ModuleStatus::InitFailed, "No in-game render cadence; optional work disabled");
             return false;
         }
-        if (ctx.sigs->rva_frontend_idler_rndr) {
-            any = hooks::CreateAndQueueHook(
-                reinterpret_cast<void*>(ctx.hoi4_base + ctx.sigs->rva_frontend_idler_rndr),
-                reinterpret_cast<void*>(&DetourFrontEndRender),
-                reinterpret_cast<void**>(&g_orig_frontend_render)) || any;
-        }
         if (ctx.sigs->rva_gmap_update) {
             any = hooks::CreateAndQueueHook(
                 reinterpret_cast<void*>(ctx.hoi4_base + ctx.sigs->rva_gmap_update),
@@ -452,6 +446,15 @@ uint64_t RunSoloRenderCadenceWorkload(uint32_t n) noexcept {
     return (draws<<32u)|pool.total_drops();
 }
 #else
+
+// Read-only menu signal, independent of the optional speed-5 frame throttle.
+bool InstallMainMenuObserver(uintptr_t base, const sig::Hoi4Signatures& sigs) {
+    if (!base || !sigs.rva_frontend_idler_rndr) return false;
+    return hooks::CreateAndQueueHook(reinterpret_cast<void*>(base + sigs.rva_frontend_idler_rndr),
+                                     reinterpret_cast<void*>(&DetourFrontEndRender),
+                                     reinterpret_cast<void**>(&g_orig_frontend_render)) &&
+           hooks::ApplyQueuedHooks();
+}
 
 bool IsInMainMenu() noexcept {
     const uint64_t fe = g_last_fe_render_ms.load(std::memory_order_relaxed);
