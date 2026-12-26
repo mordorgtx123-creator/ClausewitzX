@@ -197,6 +197,7 @@ constexpr uint16_t EliteCompileThreshold(uint64_t hr, size_t used_bytes,
     return (used_bytes < (64u * 1024u)) ? 96u : 192u;
 }
 constexpr uint32_t kGlobalCanaryCount   = 64u;
+constexpr uint8_t  kPerStubCanaryCount  = 8u;
 constexpr uint8_t  kPgoWarmupCalls      = 32u;
 constexpr uint8_t  kJitDirectPromote    = 1u;
 constexpr uint32_t kJitBatchSealSize    = 32u;  // Pack each 4 KiB page promptly (~129 B/stub -> ~30 stubs/page)
@@ -973,7 +974,10 @@ struct alignas(32) HotJitBucket {
     HotJitSlot ways[2]{};
 };
 static_assert(sizeof(HotJitBucket) == 32);
+std::atomic<uint32_t> g_sv_ttl_hours{1u};
 HotJitBucket                           g_hot_jit[kHotJitBuckets]{};
+// Parallel per-slot parity counter (keeps HotJitBucket at exact 32B cache line!).
+std::atomic<uint8_t>                   g_hot_jit_canary_ok[kHotJitBuckets][2]{};
 TaggedHotCountSlot                     g_hot_counts_v4[kHotCountSlots]{};
 std::atomic<bool>                      g_jit_arena_full{false};
 std::atomic<uint64_t>                  g_last_flush_hour{0};
@@ -992,9 +996,9 @@ struct PgoWarmupSlot {
     uint8_t                has_inline{0};
     uint8_t                multi_lvl{0};
     uint8_t                pad[1]{};
-    uintptr_t              root{0};
-    void**                 children_ptr{nullptr};
-    uint32_t               child_count{0};
+    std::atomic<uintptr_t> root{0};
+    std::atomic<void**>    children_ptr{nullptr};
+    std::atomic<uint32_t>  child_count{0};
     size_t                 hot_slot{0};
     uint32_t               evals[kPgoMaxLeaves]{};
     uint32_t               stops[kPgoMaxLeaves]{};
@@ -1669,6 +1673,7 @@ struct alignas(64) LiveTriggerWorkerSlot {
     std::atomic<uint64_t> flat_evals{0};
     std::atomic<uint64_t> pgo_reorders{0};
     std::atomic<uint64_t> jit_evals{0};
+    std::atomic<uint64_t> jit_evals_by_kind[3]{};
     std::atomic<uint64_t> direct_orig_bypasses{0};
     std::atomic<uint64_t> inlined_leaf_evals{0};
     std::atomic<uint64_t> virtual_leaf_evals{0};
@@ -1722,6 +1727,7 @@ struct PendingJitPublish {
 };
 PendingJitPublish g_pending_pub[64]{};
 uint32_t          g_pending_pub_count{0};
+std::atomic<uint32_t> g_pending_pub_count_pub{0};
 
 void PublishJitStubV4(void* cookie, jit::JitTriggerFn fn, void*) noexcept {
     const size_t pi = reinterpret_cast<size_t>(cookie);
@@ -1731,6 +1737,7 @@ void PublishJitStubV4(void* cookie, jit::JitTriggerFn fn, void*) noexcept {
     for (size_t way = 0u; way < 2u; ++way) {
         const uintptr_t cur = bkt.ways[way].root.load(std::memory_order_relaxed);
         if (cur == 0u || cur == p.root) {
+            g_hot_jit_canary_ok[p.bucket_idx][way].store(0u, std::memory_order_relaxed);
             bkt.ways[way].fn = fn;
             bkt.ways[way].root.store(p.root, std::memory_order_release);
             g_jit_stubs_published.fetch_add(1u, std::memory_order_relaxed);
@@ -1748,6 +1755,7 @@ void FlushPendingJitPageLocked() noexcept {
     if (g_jit_arena.PendingCount() == 0u) return;
     g_jit_arena.SealStagingPage(&PublishJitStubV4, nullptr);
     g_pending_pub_count = 0u;
+    g_pending_pub_count_pub.store(0u, std::memory_order_release);
     g_jit_bytes_pub.store(static_cast<uint32_t>(g_jit_arena.TotalBytes()), std::memory_order_relaxed);
     if (g_jit_arena.Exhausted() || g_jit_arena.TotalBytes() >= kLiveJitSoftCapBytes) {
         g_jit_arena_full.store(true, std::memory_order_release);
@@ -1792,6 +1800,7 @@ bool StageAndPublishJitV4(size_t hot_slot, void* root, uint8_t kind, uint8_t has
     const uintptr_t tagged_root = reinterpret_cast<uintptr_t>(root) | static_cast<uintptr_t>(kind & 3u);
     g_pending_pub[pi] = {hot_slot, tagged_root, kind, has_inline, multi_lvl, 0u, static_cast<uint32_t>(stub_len)};
     g_pending_pub_count = static_cast<uint32_t>(pi + 1u);
+    g_pending_pub_count_pub.store(g_pending_pub_count, std::memory_order_release);
     if (g_jit_arena.PendingCount() >= kJitBatchSealSize || g_jit_arena.StagingUsed() >= 3600u) {
         FlushPendingJitPageLocked();
     } else {
@@ -1845,9 +1854,11 @@ bool BuildV4JitCandidate(void* root, void* scope, uint8_t kind, bool use_inline,
             const uintptr_t cv14 = reinterpret_cast<uintptr_t>(cvt[14]);
 
             // Same-op flattening: AND inside AND, OR inside OR, OR inside NOR (De Morgan).
+            // NEVER flatten NOR inside NOR: NOR(NOR(a), b) == AND(a, NOT(b)) != NOR(a, b)!
             const int sub_op = IdentifyCompositeOp(g_flat_env, cvtbl);
-            const bool compat_sub = (sub_op == static_cast<int>(kind)) ||
-                                    (kind == 2u && sub_op == 1);
+            const bool compat_sub = (kind == 2u)
+                ? (sub_op == 1)
+                : (sub_op == static_cast<int>(kind));
             if (compat_sub && cv2 == g_flat_env.v2_false && cv3 == g_flat_env.v3_std &&
                 cv14 == g_flat_env.v14_zero && depth + 1u < 4u) {
                 out_multi_lvl = true;
@@ -1865,8 +1876,9 @@ bool BuildV4JitCandidate(void* root, void* scope, uint8_t kind, bool use_inline,
                     if (IsPlausibleFlatPtr(reinterpret_cast<const void*>(ivtbl))) {
                         auto** ivt = reinterpret_cast<void**>(ivtbl);
                         const int inner_op = IdentifyCompositeOp(g_flat_env, ivtbl);
-                        const bool compat_inner = (inner_op == static_cast<int>(kind)) ||
-                                                  (kind == 2u && inner_op == 1);
+                        const bool compat_inner = (kind == 2u)
+                            ? (inner_op == 1)
+                            : (inner_op == static_cast<int>(kind));
                         if (compat_inner &&
                             reinterpret_cast<uintptr_t>(ivt[2]) == g_flat_env.v2_false &&
                             reinterpret_cast<uintptr_t>(ivt[3]) == g_flat_env.v3_std &&
@@ -2138,10 +2150,13 @@ uint8_t __fastcall DetourCompositeTrig(FnTrigEval orig, void* trig, void* scope)
     const uintptr_t tagged_root = taddr | static_cast<uintptr_t>(KindIdx & 3u);
 
     jit::JitTriggerFn matched_fn = nullptr;
+    size_t matched_way = 0u;
     if (bkt.ways[0].root.load(std::memory_order_acquire) == tagged_root) [[likely]] {
         matched_fn = bkt.ways[0].fn;
+        matched_way = 0u;
     } else if (bkt.ways[1].root.load(std::memory_order_acquire) == tagged_root) {
         matched_fn = bkt.ways[1].fn;
+        matched_way = 1u;
     }
 
     if (matched_fn) [[likely]] {
@@ -2156,8 +2171,9 @@ uint8_t __fastcall DetourCompositeTrig(FnTrigEval orig, void* trig, void* scope)
             return orig(trig, scope);
         }
         const uint8_t jres = static_cast<uint8_t>(packed & 1u);
+        auto& slot_canary = g_hot_jit_canary_ok[hbucket][matched_way];
         if (g_trig_verify.load(std::memory_order_relaxed) ||
-            g_kind_canary_ok[5].load(std::memory_order_relaxed) < kGlobalCanaryCount) [[unlikely]] {
+            slot_canary.load(std::memory_order_relaxed) < kPerStubCanaryCount) [[unlikely]] {
             w->in_canary = 1u;
             const uint8_t ores = orig(trig, scope) ? 1u : 0u;
             w->in_canary = 0u;
@@ -2171,10 +2187,15 @@ uint8_t __fastcall DetourCompositeTrig(FnTrigEval orig, void* trig, void* scope)
                 log::Warn(msg);
                 return ores;
             }
+            const uint8_t prev_ok = slot_canary.load(std::memory_order_relaxed);
+            if (prev_ok < kPerStubCanaryCount) {
+                slot_canary.store(static_cast<uint8_t>(prev_ok + 1u), std::memory_order_relaxed);
+            }
             g_kind_canary_ok[5].fetch_add(1u, std::memory_order_relaxed);
         }
         if (ShouldRecordTriggerStats()) {
             IncStat(w->jit_evals);
+            if (KindIdx < 3u) IncStat(w->jit_evals_by_kind[KindIdx]);
             AddStat(w->inlined_leaf_evals, (packed >> 8u) & 0xFFu);
             AddStat(w->virtual_leaf_evals, (packed >> 16u) & 0xFFu);
         }
@@ -2200,7 +2221,7 @@ uint8_t __fastcall DetourCompositeTrig(FnTrigEval orig, void* trig, void* scope)
                               hr == 8u || hr == 12u || hr == 16u || hr == 24u || hr == 36u ||
                               hr == 48u || hr == 72u || hr == 96u || hr == 120u || hr == 168u ||
                               hr == 240u || hr == 360u || hr == 480u || hr == 600u || hr == 720u);
-    if (is_flush_hr && g_pending_pub_count > 0u) {
+    if (is_flush_hr && g_pending_pub_count_pub.load(std::memory_order_relaxed) > 0u) {
         uint64_t prev_hr = g_last_flush_hour.load(std::memory_order_relaxed);
         if (hr != prev_hr) {
             std::unique_lock<std::mutex> lk(g_jit_mu, std::try_to_lock);
@@ -2213,13 +2234,17 @@ uint8_t __fastcall DetourCompositeTrig(FnTrigEval orig, void* trig, void* scope)
     if (g_pgo_active_count.load(std::memory_order_acquire) > 0u) {
         for (size_t wi = 0; wi < kPgoWarmupPoolSlots; ++wi) {
             auto& ws = g_pgo_warmup[wi];
-            if (ws.state.load(std::memory_order_acquire) == 1u && ws.root == taddr &&
-                ws.children_ptr == children_ptr && ws.child_count == static_cast<uint32_t>(child_count)) {
+            if (ws.state.load(std::memory_order_acquire) == 1u &&
+                ws.root.load(std::memory_order_relaxed) == taddr &&
+                ws.children_ptr.load(std::memory_order_relaxed) == children_ptr &&
+                ws.child_count.load(std::memory_order_relaxed) == static_cast<uint32_t>(child_count)) {
                 auto* w = ClaimTriggerWorker();
                 if (!w || w->in_canary) return orig(trig, scope);
                 if (ws.busy.exchange(1u, std::memory_order_acq_rel) != 0u) return orig(trig, scope);
-                if (ws.state.load(std::memory_order_acquire) != 1u || ws.root != taddr ||
-                    ws.children_ptr != children_ptr || ws.child_count != static_cast<uint32_t>(child_count)) {
+                if (ws.state.load(std::memory_order_acquire) != 1u ||
+                    ws.root.load(std::memory_order_relaxed) != taddr ||
+                    ws.children_ptr.load(std::memory_order_relaxed) != children_ptr ||
+                    ws.child_count.load(std::memory_order_relaxed) != static_cast<uint32_t>(child_count)) {
                     ws.busy.store(0u, std::memory_order_release);
                     return orig(trig, scope);
                 }
@@ -2241,7 +2266,6 @@ uint8_t __fastcall DetourCompositeTrig(FnTrigEval orig, void* trig, void* scope)
                     if (ws.calls >= kPgoWarmupCalls) {
                         uint8_t exp = 1u;
                         if (ws.state.compare_exchange_strong(exp, 2u, std::memory_order_acq_rel)) {
-                            g_pgo_active_count.fetch_sub(1u, std::memory_order_release);
                             jit::JitLeafSpec final_specs[kPgoMaxLeaves]{};
                             const bool pgo_on = (mask & 32u) != 0u;
                             bool reordered = false;
@@ -2250,19 +2274,50 @@ uint8_t __fastcall DetourCompositeTrig(FnTrigEval orig, void* trig, void* scope)
                             } else {
                                 std::memcpy(final_specs, ws.specs, ws.step_count * sizeof(jit::JitLeafSpec));
                             }
-                            if (reordered) {
-                                g_pgo_reorders_pub.fetch_add(1u, std::memory_order_relaxed);
-                            }
+                            bool lock_busy = false;
                             if (mask & 64u) {
-                                StageAndPublishJitV4(ws.hot_slot, trig, ws.kind, ws.has_inline, ws.multi_lvl,
-                                                     final_specs, ws.step_count);
+                                (void)StageAndPublishJitV4(ws.hot_slot, trig, ws.kind, ws.has_inline, ws.multi_lvl,
+                                                           final_specs, ws.step_count, &lock_busy);
                             }
-                            ws.root = 0u;
-                            ws.state.store(0u, std::memory_order_release);
+                            if (lock_busy) {
+                                // Keep trained candidate armed so next call retries publish instead of dropping it.
+                                ws.state.store(1u, std::memory_order_release);
+                            } else {
+                                if (reordered) {
+                                    g_pgo_reorders_pub.fetch_add(1u, std::memory_order_relaxed);
+                                }
+                                g_pgo_active_count.fetch_sub(1u, std::memory_order_release);
+                                ws.root.store(0u, std::memory_order_relaxed);
+                                ws.state.store(0u, std::memory_order_release);
+                            }
                         }
                     }
                     ws.busy.store(0u, std::memory_order_release);
                     return final_res;
+                }
+                // Retry publish for a previously lock-busy trained slot.
+                if (mask & 64u) {
+                    jit::JitLeafSpec final_specs[kPgoMaxLeaves]{};
+                    const bool pgo_on = (mask & 32u) != 0u;
+                    bool reordered = false;
+                    if (pgo_on && ws.step_count >= 2u) {
+                        reordered = ComputePreJitPgoOrder(ws, final_specs);
+                    } else {
+                        std::memcpy(final_specs, ws.specs, ws.step_count * sizeof(jit::JitLeafSpec));
+                    }
+                    bool lock_busy = false;
+                    (void)StageAndPublishJitV4(ws.hot_slot, trig, ws.kind, ws.has_inline, ws.multi_lvl,
+                                               final_specs, ws.step_count, &lock_busy);
+                    if (!lock_busy) {
+                        if (reordered) g_pgo_reorders_pub.fetch_add(1u, std::memory_order_relaxed);
+                        g_pgo_active_count.fetch_sub(1u, std::memory_order_release);
+                        ws.root.store(0u, std::memory_order_relaxed);
+                        ws.state.store(0u, std::memory_order_release);
+                    }
+                } else {
+                    g_pgo_active_count.fetch_sub(1u, std::memory_order_release);
+                    ws.root.store(0u, std::memory_order_relaxed);
+                    ws.state.store(0u, std::memory_order_release);
                 }
                 ws.busy.store(0u, std::memory_order_release);
                 return orig(trig, scope);
@@ -2327,9 +2382,9 @@ uint8_t __fastcall DetourCompositeTrig(FnTrigEval orig, void* trig, void* scope)
             ws.calls = 0u;
             ws.has_inline = has_inl ? 1u : 0u;
             ws.multi_lvl = multi_lvl ? 1u : 0u;
-            ws.root = taddr;
-            ws.children_ptr = children_ptr;
-            ws.child_count = static_cast<uint32_t>(child_count);
+            ws.root.store(taddr, std::memory_order_relaxed);
+            ws.children_ptr.store(children_ptr, std::memory_order_relaxed);
+            ws.child_count.store(static_cast<uint32_t>(child_count), std::memory_order_relaxed);
             ws.hot_slot = hbucket;
             std::memset(ws.evals, 0, sizeof(ws.evals));
             std::memset(ws.stops, 0, sizeof(ws.stops));
@@ -2382,7 +2437,9 @@ int64_t* __fastcall DetourScriptValEval(const void* self, int64_t* out_val, void
         if (ShouldRecordTriggerStats()) IncStat(w->bypass_other);
         return g_orig_sv_eval(self, out_val, scope, a4);
     }
-    const uint64_t epoch = GetTriggerEpoch();
+    const uint64_t raw_epoch = GetTriggerEpoch();
+    const uint64_t ttl_h = g_sv_ttl_hours.load(std::memory_order_relaxed);
+    const uint64_t epoch = (raw_epoch && ttl_h > 1u) ? (1u + (raw_epoch - 1u) / ttl_h) : raw_epoch;
     ScopeFpStatus fp_st = ScopeFpStatus::NullPtr;
     const uint64_t fp = ComputeScopeFingerprint(scope, fp_st);
     if (!epoch || fp_st != ScopeFpStatus::Ok) {
@@ -2413,7 +2470,7 @@ int64_t* __fastcall DetourScriptValEval(const void* self, int64_t* out_val, void
     ++w->sv_depth;
     int64_t* ret = g_orig_sv_eval(self, out_val, scope, a4);
     --w->sv_depth;
-    if (GetTriggerEpoch() == epoch) w->sv_memo.Store(epoch, sa, fp, *out_val);
+    if (GetTriggerEpoch() == raw_epoch) w->sv_memo.Store(epoch, sa, fp, *out_val);
     if (ShouldRecordTriggerStats()) IncStat(w->misses);
     return ret;
 }
@@ -2515,6 +2572,9 @@ public:
         if (cfg.SubhookEnabled(desc_, "sub_trigger_leaf_inline", true))  mask |= 128u;
         g_trig_verify.store(cfg.ExperimentalSubhookEnabled(desc_, "sub_trigger_verify_parity", false),
                             std::memory_order_relaxed);
+        g_sv_ttl_hours.store((cfg.trigger_cache_ttl_hours >= 1u && cfg.trigger_cache_ttl_hours <= 24u)
+                                 ? cfg.trigger_cache_ttl_hours : 1u,
+                             std::memory_order_relaxed);
         g_trig_bench_diag.store(cfg.bench_recording && cfg.BenchDiagnostics(), std::memory_order_relaxed);
         g_trig_mask.store(mask & (hooked | 16u | 32u | 64u | 128u), std::memory_order_release);
     }
@@ -2535,9 +2595,9 @@ public:
         LiveTriggerCacheStats st{};
         ReadLiveTriggerCacheStats(st);
         return {
-            {"and_trig_eval",      st.flat_evals + st.jit_evals, {}, (h & 1u) != 0},
-            {"or_trig_eval",       0, {}, (h & 2u) != 0},
-            {"nor_trig_eval",      0, {}, (h & 4u) != 0},
+            {"and_trig_eval",      st.jit_evals_and, {}, (h & 1u) != 0},
+            {"or_trig_eval",       st.jit_evals_or,  {}, (h & 2u) != 0},
+            {"nor_trig_eval",      st.jit_evals_nor, {}, (h & 4u) != 0},
             {"script_val_eval",    st.hits + st.misses, {}, (h & 8u) != 0},
             {"pool_bytes",         st.pool_bytes, {}, true},
             {"hot_plans",          st.hot_plans, {}, true},
@@ -2596,6 +2656,9 @@ void ReadLiveTriggerCacheStats(LiveTriggerCacheStats& out) noexcept {
         out.flat_evals += w.flat_evals.load(std::memory_order_relaxed);
         out.pgo_reorders += w.pgo_reorders.load(std::memory_order_relaxed);
         out.jit_evals += w.jit_evals.load(std::memory_order_relaxed);
+        out.jit_evals_and += w.jit_evals_by_kind[0].load(std::memory_order_relaxed);
+        out.jit_evals_or  += w.jit_evals_by_kind[1].load(std::memory_order_relaxed);
+        out.jit_evals_nor += w.jit_evals_by_kind[2].load(std::memory_order_relaxed);
         out.direct_orig_bypasses += w.direct_orig_bypasses.load(std::memory_order_relaxed);
         out.inlined_leaf_evals += w.inlined_leaf_evals.load(std::memory_order_relaxed);
         out.virtual_leaf_evals += w.virtual_leaf_evals.load(std::memory_order_relaxed);

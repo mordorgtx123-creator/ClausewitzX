@@ -215,15 +215,16 @@ try {
 }
 
 $tmpSig = "$resolvedSig.tmp-$([guid]::NewGuid().ToString('N'))"
+$bakSig = "$resolvedSig.bak-$([guid]::NewGuid().ToString('N'))"
 try {
     [IO.File]::WriteAllBytes($tmpSig, $sigBytes)
     if ([IO.File]::Exists($resolvedSig)) {
-        [IO.File]::Replace($tmpSig, $resolvedSig, $null)
+        [IO.File]::Replace($tmpSig, $resolvedSig, $bakSig)
     } else {
         [IO.File]::Move($tmpSig, $resolvedSig)
     }
 } finally {
-    Remove-Item -LiteralPath $tmpSig -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $tmpSig, $bakSig -Force -ErrorAction SilentlyContinue
 }
 
 Write-Host "Signed manifest successfully:"

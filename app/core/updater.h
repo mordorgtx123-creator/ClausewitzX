@@ -5,11 +5,11 @@
 
 namespace turbo::updater {
 
-inline constexpr const char* kCurrentVersion = "1.1.0";
-// Set to your GitHub Releases manifest URL once the repository is created, e.g.:
-// "https://github.com/<owner>/<repo>/releases/latest/download/manifest.json"
+inline constexpr const char* kCurrentVersion = "1.1.1";
+// GitHub Releases manifest URL (verified with ECDSA P-256 manifest.json.sig).
 // Users or tests can also override it via config.json ("update_manifest_url").
-inline constexpr const char* kDefaultManifestUrl = "";
+inline constexpr const char* kDefaultManifestUrl =
+    "https://github.com/mordorgtx123-creator/ClausewitzX/releases/latest/download/manifest.json";
 
 enum class UpdateState : uint8_t {
     Idle = 0,

@@ -95,6 +95,9 @@ struct LiveTriggerCacheStats {
     uint64_t jit_bytes{};
     uint64_t jit_code_bytes{};
     uint64_t jit_evals{};
+    uint64_t jit_evals_and{};
+    uint64_t jit_evals_or{};
+    uint64_t jit_evals_nor{};
     uint64_t direct_orig_bypasses{};
     uint64_t pool_bytes{};
     uint64_t hot_plans{};

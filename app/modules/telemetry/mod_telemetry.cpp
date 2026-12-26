@@ -844,6 +844,7 @@ bool TimingComplete() noexcept {
 std::atomic<ULONGLONG> g_last_completed_tick{0};
 bool g_prev_foreground=true;
 LARGE_INTEGER g_prev_hour_end{};
+void* g_prev_game_state = nullptr; // tick-owner only: detects save/campaign reload
 std::atomic<bool> g_month_timer_ready{false};
 std::atomic<bool> g_dirty_bypass{false};
 std::atomic<bool> g_mod_tuner_enabled{false};
@@ -1065,9 +1066,21 @@ void __fastcall DetourHourlyTick(void* game_state) {
         g_agg.ResetRun(drops); g_day_hours.reset();g_wall_hours={};
         AdvanceFrameDay(); // do not attribute pre-first-tick frames to this run's first day
         g_day_start_qpc=arrival; g_prev_hour_end.QuadPart=0;
+        g_prev_game_state=game_state;
         g_tick_epoch=epoch; g_prev_rates=g_counter_diagnostics.load(std::memory_order_acquire) ? ReadRates() : ModuleRates{};
         (void)g_month_window.advance(); // discard any event predating the new recording window
         g_live_clock={};
+    } else if (game_state && g_prev_game_state && game_state != g_prev_game_state) {
+        // Different campaign/save loaded without stopping CSV recording: never mix hours across saves.
+        g_day_hours.reset();
+        g_wall_hours = {};
+        g_prev_hour_end.QuadPart = 0;
+        g_day_start_qpc = arrival;
+        AdvanceFrameDay();
+        g_tuner_baselines_dirty.store(true, std::memory_order_release);
+        g_prev_game_state = game_state;
+    } else if (game_state && !g_prev_game_state) {
+        g_prev_game_state = game_state;
     }
     if (g_prev_hour_end.QuadPart>0 && arrival.QuadPart>=g_prev_hour_end.QuadPart && g_qpc_freq.QuadPart>0) {
         const double gap=1000.0*static_cast<double>(arrival.QuadPart-g_prev_hour_end.QuadPart)/g_qpc_freq.QuadPart;
