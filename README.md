@@ -41,20 +41,18 @@ Measured on `Hearts of Iron IV v1.20.2.0` (`vanilla_bypass` with optimizations o
 *†Reached `2000.01.01.12` in both modes with zero crashes on HDD; needs a longer timeout or SSD test.*  
 *‡Built for HOI4 `1.19.2.0` — crashes identically in both modes due to mod incompatibility (`Unknown modifier: sp_tag_*`).*
 
-### 1936 & 1942-Stress Comparison (SSD)
+### 1936 & 1942-Stress Scenarios (SSD)
 
-Side-by-side comparison against unaccelerated **Vanilla** and open-source **`HOI4-Perf-Accelerator v1.2.3`** (which enables `fg_speed5_decouple` and `startup_skip_vsync`).
+Measured side by side against unaccelerated **Vanilla** (`0` dropped 3D frames, speed-5 rendering throttle off).
 
 | Scenario | Build | Startup | Avg Day (Median) | Sec / Month | vs Vanilla | FPS / 1% Low | Avg RAM (WS / Private) |
 |---|---|---:|---:|---:|---:|---:|---:|
 | **1936** (38d) | Vanilla | `106.6s` | `1177 ms` (`1129`) | `35.3 s` | `1.00×` | `23.7 / 18.8` | `4499 / 7620 MB` |
 | **1936** (38d) | **ClausewitzX** | **`49.1s`**\* | `1097 ms` (`1033`) | `32.9 s` | **`1.07×`** | **`25.3 / 20.3`** | `4522 / 7716 MB` |
-| **1936** (38d) | `v1.2.3` | `46.3s` | `954 ms` (`917`) | `28.6 s` | `1.23×` | — | `4622 / 7829 MB` |
 | **1942-stress** (25d) | Vanilla | `69.6s` | `1181 ms` (`1138`) | `35.4 s` | `1.00×` | `22.8 / 18.2` | `4451 / 7570 MB` |
 | **1942-stress** (25d) | **ClausewitzX** | **`55.3s`** | `1125 ms` (`1071`) | `33.7 s` | **`1.05×`** | **`24.4 / 19.5`** | `4518 / 7715 MB` |
-| **1942-stress** (25d) | `v1.2.3` | `50.5s` | `934 ms` (`882`) | `28.0 s` | `1.26×` | — | `4644 / 7846 MB` |
 
-*\*Measured with warm checksum cache. ClausewitzX used `100–126 MB` less Working Set and `113–131 MB` less Private Bytes on average than `v1.2.3`, with speed-5 rendering throttle left off by default.*
+*\*Measured with warm checksum cache.*
 
 <details>
 <summary>Test PC & methodology</summary>
