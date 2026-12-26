@@ -37,7 +37,9 @@ bool ExerciseNewAppendFile(const std::wstring& path,bool& created) noexcept {
 #include <cstdio>
 #include <mutex>
 #include <algorithm>
+#include <atomic>
 #include <climits>
+#include <cstring>
 #include <cstdint>
 #include <limits>
 
@@ -46,6 +48,7 @@ namespace turbo::log {
 namespace {
 std::mutex g_mu;
 HANDLE g_file = INVALID_HANDLE_VALUE;
+std::atomic<HANDLE> g_crash_handle{INVALID_HANDLE_VALUE};
 std::string g_buffer;
 std::wstring g_target; // never move old pending bytes to a different file
 std::uint64_t g_omitted=0;
@@ -83,6 +86,7 @@ void Init(const std::wstring& log_path) {
     std::lock_guard<std::mutex> lk(g_mu);
     if(g_file!=INVALID_HANDLE_VALUE){
         if(!FlushLocked())return; // retain the original destination and its unconfirmed suffix
+        g_crash_handle.store(INVALID_HANDLE_VALUE, std::memory_order_release);
         CloseHandle(g_file);g_file=INVALID_HANDLE_VALUE;
     }
     if((!g_buffer.empty()||g_omitted) && !g_target.empty() && g_target!=log_path)return;
@@ -90,6 +94,7 @@ void Init(const std::wstring& log_path) {
     storage::EnsureDirectories();
     g_file = CreateFileW(log_path.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
                          nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    g_crash_handle.store(g_file, std::memory_order_release);
     g_buffer.reserve(16384);
 }
 
@@ -123,6 +128,20 @@ void Write(Level lvl, const std::string& msg) {
 void Info(const std::string& msg)  { Write(Level::Info, msg); }
 void Warn(const std::string& msg)  { Write(Level::Warn, msg); }
 void Error(const std::string& msg) { Write(Level::Error, msg); }
+
+void WriteCrashSafe(const char* msg) noexcept {
+    if (!msg || !msg[0]) return;
+    const HANDLE h = g_crash_handle.load(std::memory_order_acquire);
+    if (h != INVALID_HANDLE_VALUE) {
+        const size_t len = std::strlen(msg);
+        DWORD written = 0;
+        (void)WriteFile(h, msg, static_cast<DWORD>(len), &written, nullptr);
+        (void)WriteFile(h, "\r\n", 2u, &written, nullptr);
+    } else {
+        OutputDebugStringA(msg);
+        OutputDebugStringA("\r\n");
+    }
+}
 
 bool Flush() {
     std::lock_guard<std::mutex> lk(g_mu);

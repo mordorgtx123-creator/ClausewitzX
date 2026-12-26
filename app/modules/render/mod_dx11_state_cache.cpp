@@ -729,15 +729,18 @@ bool PatchContext1Vtbl(ID3D11DeviceContext* ctx, void** vtbl, Dx11VtblTable& ori
     if (FAILED(ctx->QueryInterface(kIIDCtx1, reinterpret_cast<void**>(&ctx1))) || !ctx1) {
         return false;
     }
-    ctx1->Release();
+    // Only patch ID3D11DeviceContext1 slots while holding ctx1 and only if it
+    // shares the exact backing vtable with ctx (avoids OOB on wrapper contexts).
+    void** vtbl1 = *reinterpret_cast<void***>(ctx1);
     bool ok = false;
-    if (vtbl[kSlotVSSetCB1] && vtbl[kSlotPSSetCB1]) {
-        const bool h1 = PatchVtblSlot(vtbl, kSlotVSSetCB1, reinterpret_cast<void*>(&HookCtx_VSSetCB1<false>),
+    if (vtbl1 == vtbl && vtbl1[kSlotVSSetCB1] && vtbl1[kSlotPSSetCB1]) {
+        const bool h1 = PatchVtblSlot(vtbl1, kSlotVSSetCB1, reinterpret_cast<void*>(&HookCtx_VSSetCB1<false>),
                                       reinterpret_cast<void**>(&orig.vs_cb1), recs, rec_count);
-        const bool h2 = PatchVtblSlot(vtbl, kSlotPSSetCB1, reinterpret_cast<void*>(&HookCtx_PSSetCB1<false>),
+        const bool h2 = PatchVtblSlot(vtbl1, kSlotPSSetCB1, reinterpret_cast<void*>(&HookCtx_PSSetCB1<false>),
                                       reinterpret_cast<void**>(&orig.ps_cb1), recs, rec_count);
         ok = h1 && h2;
     }
+    ctx1->Release();
     return ok;
 }
 

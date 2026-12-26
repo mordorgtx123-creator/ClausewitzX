@@ -116,7 +116,12 @@ int GuiMouseButton(UINT msg,WPARAM wp,bool& down) noexcept {
         default:down=false;return -1;
     }
 }
+std::atomic<void(*)() noexcept> g_clean_exit_cb{nullptr};
+
 LRESULT CALLBACK HookedWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_DESTROY && hwnd == g_hwnd) {
+        if (auto cb = g_clean_exit_cb.load(std::memory_order_acquire)) cb();
+    }
     if (IsUserInputMessage(msg)) {
         // Instantly wakes Speed-5 idle 3D render decouple (0 ms latency).
         modules::NotifyUserInput();
@@ -188,25 +193,49 @@ void EnsureImGuiInitialized(IDXGISwapChain* sc) {
     }
     QueryPerformanceFrequency(&g_qpc_freq);
     QueryPerformanceCounter(&g_prev_present);
-    if (modules::IsDx11StateCacheEnabled()) {
-        // Reduce swapchain frame queue latency cleanly (fail-safe; never touches vanilla_bypass).
-        static const GUID kIIDDxgiDev1 = {
-            0x77db970fu, 0x6276u, 0x48bau, {0xbau, 0x28u, 0x07u, 0x01u, 0x43u, 0xb4u, 0x39u, 0x2cu}
-        };
-        IDXGIDevice1* dxgi_dev1 = nullptr;
-        if (SUCCEEDED(g_device->QueryInterface(kIIDDxgiDev1, reinterpret_cast<void**>(&dxgi_dev1))) && dxgi_dev1) {
-            if (SUCCEEDED(dxgi_dev1->SetMaximumFrameLatency(2u))) {
-                log::Info("[DX11] IDXGIDevice1::SetMaximumFrameLatency(2) applied.");
-            }
-            dxgi_dev1->Release();
-        }
-    }
     g_imgui_ready.store(true, std::memory_order_release);
     xray::MarkDx11Swapchain();
     log::Info("DX11 Dear ImGui overlay initialized.");
 }
 
+void SyncMaximumFrameLatency(ID3D11Device* dev, bool want_low_latency) noexcept {
+    if (!dev) return;
+    static bool s_saved_valid = false;
+    static UINT s_saved_latency = 0u;
+    static bool s_low_active = false;
+    if (want_low_latency == s_low_active && (s_saved_valid || !want_low_latency)) return;
+    static const GUID kIIDDxgiDev1 = {
+        0x77db970fu, 0x6276u, 0x48bau, {0xbau, 0x28u, 0x07u, 0x01u, 0x43u, 0xb4u, 0x39u, 0x2cu}
+    };
+    IDXGIDevice1* dxgi_dev1 = nullptr;
+    if (FAILED(dev->QueryInterface(kIIDDxgiDev1, reinterpret_cast<void**>(&dxgi_dev1))) || !dxgi_dev1) return;
+    if (!s_saved_valid) {
+        UINT cur_lat = 0u;
+        if (SUCCEEDED(dxgi_dev1->GetMaximumFrameLatency(&cur_lat)) && cur_lat > 0u) {
+            s_saved_latency = cur_lat;
+            s_saved_valid = true;
+        }
+    }
+    if (want_low_latency && !s_low_active) {
+        if (SUCCEEDED(dxgi_dev1->SetMaximumFrameLatency(2u))) {
+            s_low_active = true;
+            log::Info("[DX11] IDXGIDevice1::SetMaximumFrameLatency(2) applied.");
+        }
+    } else if (!want_low_latency && s_low_active && s_saved_valid) {
+        if (SUCCEEDED(dxgi_dev1->SetMaximumFrameLatency(s_saved_latency))) {
+            s_low_active = false;
+            log::Info("[DX11] IDXGIDevice1::SetMaximumFrameLatency restored.");
+        }
+    }
+    dxgi_dev1->Release();
+}
+
 HRESULT STDMETHODCALLTYPE DetourPresent(IDXGISwapChain* sc, UINT sync_interval, UINT flags) {
+    constexpr UINT kDxgiPresentTest = 0x00000001u;
+    // Never count DXGI_PRESENT_TEST probes as frames, draw UI, or alter VSync/pacing.
+    if ((flags & kDxgiPresentTest) != 0u) {
+        return g_orig_present(sc, sync_interval, flags);
+    }
     // Immediate-context DX11 state caching is gated by IsDx11StateCacheEnabled() below
     // (never attached in vanilla_bypass). Our overlay draw preserves RTV/DSV and
     // auxiliary shader stages losslessly.
@@ -214,6 +243,7 @@ HRESULT STDMETHODCALLTYPE DetourPresent(IDXGISwapChain* sc, UINT sync_interval, 
     // before InstallDx11Hook() runs asynchronously.
     EnsureImGuiInitialized(sc);
     if(sc!=g_overlay_chain)return g_orig_present(sc,sync_interval,flags);
+    SyncMaximumFrameLatency(g_device, modules::IsDx11StateCacheEnabled());
     xray::MarkFirstPresent();
     double frame_ms = 0.0;
     if (g_imgui_ready.load(std::memory_order_acquire)) {
@@ -270,10 +300,11 @@ HRESULT STDMETHODCALLTYPE DetourPresent(IDXGISwapChain* sc, UINT sync_interval, 
     }
     UINT eff_sync = sync_interval;
     UINT eff_flags = flags;
-    constexpr UINT kDxgiPresentTest = 0x00000001u;
     constexpr UINT kDxgiPresentAllowTearing = 0x00000200u;
     constexpr HRESULT kDxgiErrorInvalidCall = static_cast<HRESULT>(0x887A0001L);
-    const bool boot_loading = (modules::GetHourlyTickCount() == 0u);
+    const bool boot_loading = modules::IsTelemetryHourlyHooked() &&
+                              !modules::IsInMainMenu() &&
+                              (modules::GetHourlyTickCount() == 0u);
     const bool active_speed5 = (!modules::IsInMainMenu() && modules::IsSpeed5Active());
     if (modules::IsDx11SmartVsyncEnabled() && sync_interval > 0u &&
         (flags & kDxgiPresentTest) == 0u && (boot_loading || active_speed5)) {
@@ -422,8 +453,12 @@ void SetOverlayVisible(bool visible) {
 }
 bool IsOverlayVisible() noexcept { return g_overlay_visible.load(std::memory_order_relaxed); }
 void ToggleOverlayVisible() noexcept {
-    const bool next = !g_overlay_visible.load(std::memory_order_relaxed);
+    const bool next = !IsOverlayVisible();
     SetOverlayVisible(next);
+}
+
+void SetCleanExitCallback(void(*cb)() noexcept) noexcept {
+    g_clean_exit_cb.store(cb, std::memory_order_release);
 }
 
 } // namespace turbo::ui

@@ -25,6 +25,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace turbo::modules {
@@ -342,13 +343,9 @@ public:
         af.sync_on_close = sync_on_close;
         af.buf.reserve(kChunkBytes);
         handles_.emplace(handle, std::move(af));
-        // Arm single-slot lock-free fast-path for tiny 13-byte autosave writes (2.92M calls!)
-        void* expected_null = nullptr;
-        if (fast_handle_.compare_exchange_strong(expected_null, handle, std::memory_order_release)) {
-            fast_owner_tid_.store(FastSaveTid(), std::memory_order_release);
-            fast_pos_ = 0u;
-            fast_sync_close_ = sync_on_close;
-            if (fast_buf_.size() != kChunkBytes) fast_buf_.resize(kChunkBytes);
+        {
+            std::lock_guard<std::mutex> qlk(mu_);
+            failed_handles_.erase(handle);
         }
         files_.fetch_add(1u, std::memory_order_relaxed);
         in_flight_.fetch_add(1u, std::memory_order_release);
@@ -357,139 +354,84 @@ public:
 
     bool IsTracked(void* handle) noexcept {
         if (in_flight_.load(std::memory_order_acquire) == 0u || !handle) return false;
-        if (fast_handle_.load(std::memory_order_relaxed) == handle) return true;
         std::lock_guard<std::mutex> lk(handles_mu_);
         return handles_.count(handle) != 0;
     }
 
     // Returns true if handle was tracked and bytes were buffered/enqueued.
+    // All writes for a handle share a single buffer under handles_mu_ so
+    // cross-thread writes never split across two buffers or drop data on close.
     bool Write(void* handle, const void* data, size_t len, int64_t& out_ret) noexcept {
         if (in_flight_.load(std::memory_order_acquire) == 0u || !handle) return false;
-        // ZERO-MUTEX, ZERO-MAP-LOOKUP fast path for the active single-writer autosave handle!
-        if (fast_handle_.load(std::memory_order_relaxed) == handle &&
-            fast_owner_tid_.load(std::memory_order_relaxed) == FastSaveTid()) [[likely]] {
-            if (len == 0u) { out_ret = 0; return true; }
-            if (fast_pos_ + len <= kChunkBytes) [[likely]] {
-                std::memcpy(fast_buf_.data() + fast_pos_, data, len);
-                fast_pos_ += len;
-                fast_bytes_ += static_cast<uint64_t>(len);
-                out_ret = static_cast<int64_t>(len);
-                return true;
-            }
-            // Buffer full: flush full 256 KiB chunk to background writer thread
-            std::vector<uint8_t> full;
-            full.swap(fast_buf_);
-            full.resize(fast_pos_);
-            fast_buf_.resize(kChunkBytes);
-            fast_pos_ = 0u;
-            bytes_.fetch_add(fast_bytes_, std::memory_order_relaxed);
-            fast_bytes_ = 0u;
-            EnqueueJob(handle, std::move(full), false);
-            const auto* src = static_cast<const uint8_t*>(data);
-            size_t rem = len;
-            while (rem > kChunkBytes) {
-                std::vector<uint8_t> direct(src, src + kChunkBytes);
-                src += kChunkBytes;
-                rem -= kChunkBytes;
-                EnqueueJob(handle, std::move(direct), false);
-            }
-            if (rem > 0u) {
-                std::memcpy(fast_buf_.data(), src, rem);
-                fast_pos_ = rem;
-            }
-            bytes_.fetch_add(static_cast<uint64_t>(len), std::memory_order_relaxed);
-            out_ret = static_cast<int64_t>(len);
-            return true;
-        }
-        {
-            std::lock_guard<std::mutex> lk(handles_mu_);
-            auto it = handles_.find(handle);
-            if (it == handles_.end()) return false;
-            if (len == 0) { out_ret = 0; return true; }
-            const auto* src = static_cast<const uint8_t*>(data);
-            size_t rem = len;
-            auto& af = it->second;
-            while (rem > 0) {
-                const size_t space = kChunkBytes - af.buf.size();
-                const size_t take = (rem < space) ? rem : space;
-                af.buf.insert(af.buf.end(), src, src + take);
-                src += take;
-                rem -= take;
-                if (af.buf.size() >= kChunkBytes) {
-                    std::vector<uint8_t> full;
-                    full.swap(af.buf);
-                    af.buf.reserve(kChunkBytes);
-                    EnqueueJob(handle, std::move(full), false);
+        std::lock_guard<std::mutex> lk(handles_mu_);
+        auto it = handles_.find(handle);
+        if (it == handles_.end()) return false;
+        if (len == 0) { out_ret = 0; return true; }
+        if (!data) { out_ret = -1; return true; }
+        const auto* src = static_cast<const uint8_t*>(data);
+        size_t rem = len;
+        auto& af = it->second;
+        bool queued_ok = true;
+        while (rem > 0) {
+            const size_t space = kChunkBytes - af.buf.size();
+            const size_t take = (rem < space) ? rem : space;
+            af.buf.insert(af.buf.end(), src, src + take);
+            src += take;
+            rem -= take;
+            if (af.buf.size() >= kChunkBytes) {
+                std::vector<uint8_t> full;
+                full.swap(af.buf);
+                af.buf.reserve(kChunkBytes);
+                if (!EnqueueJob(handle, std::move(full), false)) {
+                    queued_ok = false;
+                    break;
                 }
             }
-            bytes_.fetch_add(static_cast<uint64_t>(len), std::memory_order_relaxed);
-            out_ret = static_cast<int64_t>(len);
+        }
+        if (!queued_ok || HasHandleError(handle)) {
+            out_ret = -1;
             return true;
         }
+        bytes_.fetch_add(static_cast<uint64_t>(len), std::memory_order_relaxed);
+        out_ret = static_cast<int64_t>(len);
+        return true;
     }
 
     bool Flush(void* handle, int& out_ret) noexcept {
         if (in_flight_.load(std::memory_order_acquire) == 0u || !handle) return false;
-        if (fast_handle_.load(std::memory_order_relaxed) == handle &&
-            fast_owner_tid_.load(std::memory_order_relaxed) == FastSaveTid()) {
-            if (fast_pos_ > 0u) {
-                std::vector<uint8_t> partial;
-                partial.swap(fast_buf_);
-                partial.resize(fast_pos_);
-                fast_buf_.resize(kChunkBytes);
-                fast_pos_ = 0u;
-                bytes_.fetch_add(fast_bytes_, std::memory_order_relaxed);
-                fast_bytes_ = 0u;
-                EnqueueJob(handle, std::move(partial), false);
-            }
-            out_ret = 1;
-            return true;
-        }
-        std::lock_guard<std::mutex> lk(handles_mu_);
-        auto it = handles_.find(handle);
-        if (it == handles_.end()) return false;
-        if (!it->second.buf.empty()) {
-            std::vector<uint8_t> partial;
-            partial.swap(it->second.buf);
-            it->second.buf.reserve(kChunkBytes);
-            EnqueueJob(handle, std::move(partial), false);
-        }
-        out_ret = 1;
-        return true;
-    }
-
-    // Submits final tail + close job. If sync_on_close (e.g. _temp rename target),
-    // waits only for the background queue to finish closing this handle.
-    bool Close(void* handle, int& out_ret) noexcept {
-        if (in_flight_.load(std::memory_order_acquire) == 0u || !handle) return false;
-        bool need_sync = false;
-        std::vector<uint8_t> tail;
-        if (fast_handle_.load(std::memory_order_relaxed) == handle) {
-            if (fast_pos_ > 0u) {
-                tail.assign(fast_buf_.data(), fast_buf_.data() + fast_pos_);
-                fast_pos_ = 0u;
-            }
-            bytes_.fetch_add(fast_bytes_, std::memory_order_relaxed);
-            fast_bytes_ = 0u;
-            need_sync = fast_sync_close_;
-            fast_owner_tid_.store(0u, std::memory_order_release);
-            fast_handle_.store(nullptr, std::memory_order_release);
-            std::lock_guard<std::mutex> lk(handles_mu_);
-            handles_.erase(handle);
-        } else {
+        {
             std::lock_guard<std::mutex> lk(handles_mu_);
             auto it = handles_.find(handle);
             if (it == handles_.end()) return false;
-            need_sync = it->second.sync_on_close;
+            if (!it->second.buf.empty()) {
+                std::vector<uint8_t> partial;
+                partial.swap(it->second.buf);
+                it->second.buf.reserve(kChunkBytes);
+                (void)EnqueueJob(handle, std::move(partial), false);
+            }
+        }
+        FlushAllPending();
+        out_ret = HasHandleError(handle) ? 0 : 1;
+        return true;
+    }
+
+    // Submits final tail + close job and waits for completion so write/close
+    // failures are reported accurately back to the caller.
+    bool Close(void* handle, int& out_ret) noexcept {
+        if (in_flight_.load(std::memory_order_acquire) == 0u || !handle) return false;
+        std::vector<uint8_t> tail;
+        {
+            std::lock_guard<std::mutex> lk(handles_mu_);
+            auto it = handles_.find(handle);
+            if (it == handles_.end()) return false;
             tail.swap(it->second.buf);
             handles_.erase(it);
         }
         // Keep in_flight_ >= 1 until background thread finishes closing real_handle!
-        EnqueueJob(handle, std::move(tail), true);
-        if (need_sync) {
-            FlushAllPending();
-        }
-        out_ret = 1;
+        const bool queued_ok = EnqueueJob(handle, std::move(tail), true);
+        FlushAllPending();
+        const bool failed = !queued_ok || ConsumeHandleError(handle);
+        out_ret = failed ? 0 : 1;
         return true;
     }
 
@@ -502,28 +444,13 @@ public:
     }
 
     uint64_t Files() const noexcept    { return files_.load(std::memory_order_relaxed); }
-    uint64_t Bytes() const noexcept    { return bytes_.load(std::memory_order_relaxed) + fast_bytes_; }
+    uint64_t Bytes() const noexcept    { return bytes_.load(std::memory_order_relaxed); }
     uint64_t Chunks() const noexcept   { return chunks_.load(std::memory_order_relaxed); }
     uint64_t Barriers() const noexcept { return barriers_.load(std::memory_order_relaxed); }
     uint64_t Errors() const noexcept   { return errors_.load(std::memory_order_relaxed); }
     bool     HasInFlight() const noexcept { return in_flight_.load(std::memory_order_acquire) != 0u; }
 
 private:
-    static uint32_t FastSaveTid() noexcept {
-#if defined(_WIN32) && defined(__x86_64__) && defined(__GNUC__)
-        uint32_t tid = 0;
-        __asm__("movl %%gs:0x48, %0" : "=r"(tid));
-        return tid;
-#else
-        return 1u;
-#endif
-    }
-    std::atomic<void*>    fast_handle_{nullptr};
-    std::atomic<uint32_t> fast_owner_tid_{0};
-    std::vector<uint8_t>  fast_buf_{};
-    size_t                fast_pos_{0};
-    uint64_t              fast_bytes_{0};
-    bool                  fast_sync_close_{false};
     struct ActiveFile {
         std::vector<uint8_t> buf;
         bool sync_on_close{false};
@@ -534,13 +461,36 @@ private:
         bool close_handle{false};
     };
 
-    void EnqueueJob(void* handle, std::vector<uint8_t>&& data, bool close_handle) noexcept {
+    void RecordHandleError(void* handle) noexcept {
+        errors_.fetch_add(1u, std::memory_order_relaxed);
+        std::lock_guard<std::mutex> lk(mu_);
+        failed_handles_.insert(handle);
+    }
+
+    bool HasHandleError(void* handle) noexcept {
+        std::lock_guard<std::mutex> lk(mu_);
+        return failed_handles_.count(handle) != 0u;
+    }
+
+    bool ConsumeHandleError(void* handle) noexcept {
+        std::lock_guard<std::mutex> lk(mu_);
+        return failed_handles_.erase(handle) != 0u;
+    }
+
+    bool EnqueueJob(void* handle, std::vector<uint8_t>&& data, bool close_handle) noexcept {
         std::unique_lock<std::mutex> lk(mu_);
         cv_space_.wait(lk, [this]() { return queue_.size() < kMaxQueued || stop_req_; });
+        if (stop_req_) {
+            errors_.fetch_add(1u, std::memory_order_relaxed);
+            failed_handles_.insert(handle);
+            if (close_handle) in_flight_.fetch_sub(1u, std::memory_order_release);
+            return false;
+        }
         queue_.push_back({handle, std::move(data), close_handle});
         if (!queue_.back().data.empty()) chunks_.fetch_add(1u, std::memory_order_relaxed);
         lk.unlock();
         cv_work_.notify_one();
+        return true;
     }
 
     void WorkerLoop() noexcept {
@@ -566,17 +516,14 @@ private:
             }
             cv_space_.notify_one();
 
-            if (!job.data.empty() && wfn) {
-                const int64_t wr = wfn(job.handle, job.data.data(), job.data.size(), ctx);
-                if (wr != static_cast<int64_t>(job.data.size())) {
-                    errors_.fetch_add(1u, std::memory_order_relaxed);
+            if (!job.data.empty()) {
+                if (!wfn || wfn(job.handle, job.data.data(), job.data.size(), ctx) != static_cast<int64_t>(job.data.size())) {
+                    RecordHandleError(job.handle);
                 }
             }
             if (job.close_handle) {
-                if (cfn) {
-                    if (cfn(job.handle, ctx) == 0) {
-                        errors_.fetch_add(1u, std::memory_order_relaxed);
-                    }
+                if (!cfn || cfn(job.handle, ctx) == 0) {
+                    RecordHandleError(job.handle);
                 }
                 in_flight_.fetch_sub(1u, std::memory_order_release);
             }
@@ -597,6 +544,7 @@ private:
     std::condition_variable cv_space_;
     std::condition_variable cv_done_;
     std::deque<Job> queue_;
+    std::unordered_set<void*> failed_handles_;
     std::thread worker_;
     WriteFn write_fn_{nullptr};
     CloseFn close_fn_{nullptr};

@@ -849,6 +849,7 @@ std::atomic<bool> g_dirty_bypass{false};
 std::atomic<bool> g_mod_tuner_enabled{false};
 std::atomic<uint32_t> g_mod_tuner_base_stale_ms{250};
 uint64_t g_prev_tuner_sgui = 0, g_prev_tuner_pf = 0, g_prev_tuner_sup = 0; // tick-owner only
+std::atomic<bool> g_tuner_baselines_dirty{true};
 TelemetryDumpFn g_dump=nullptr; TelemetryTotalsFn g_totals=nullptr; // bound before init
 ModuleRates g_prev_rates{};
 std::atomic<unsigned> g_write_errors{0};
@@ -1031,6 +1032,7 @@ void __fastcall DetourMonthlyTick(void* game_state) {
 }
 
 std::atomic<bool> g_in_hourly_tick{false};
+std::atomic<bool> g_hourly_hooked{false};
 std::atomic<bool> g_first_hour_done{false};
 
 struct HourlyTickGuard {
@@ -1171,16 +1173,23 @@ void __fastcall DetourHourlyTick(void* game_state) {
         SaveAsyncAndNegCacheStats ss{};
         ReadSaveAsyncAndNegCacheStats(ss);
         tune::ModTunerInput ti{};
-        ti.scripted_gui_calls_delta = Delta(sgui_c, g_prev_tuner_sgui);
-        ti.pathfind_calls_delta     = Delta(wl.pathfind_calls, g_prev_tuner_pf);
-        ti.supply_calls_delta       = Delta(wl.supply_calls, g_prev_tuner_sup);
-        ti.dir_snap_indexed_entries = ss.dir_snap_indexed_entries;
-        ti.base_scripted_gui_stale_ms = g_mod_tuner_base_stale_ms.load(std::memory_order_relaxed);
-        g_prev_tuner_sgui = sgui_c;
-        g_prev_tuner_pf   = wl.pathfind_calls;
-        g_prev_tuner_sup  = wl.supply_calls;
-        const auto mt = tune::GlobalModTuner().ObserveDay(ti);
-        SetDynamicScriptedGuiStaleMs(mt.effective_scripted_gui_stale_ms);
+        const bool need_sync = g_tuner_baselines_dirty.exchange(false, std::memory_order_acq_rel);
+        if (need_sync) {
+            g_prev_tuner_sgui = sgui_c;
+            g_prev_tuner_pf   = wl.pathfind_calls;
+            g_prev_tuner_sup  = wl.supply_calls;
+        } else {
+            ti.scripted_gui_calls_delta = Delta(sgui_c, g_prev_tuner_sgui);
+            ti.pathfind_calls_delta     = Delta(wl.pathfind_calls, g_prev_tuner_pf);
+            ti.supply_calls_delta       = Delta(wl.supply_calls, g_prev_tuner_sup);
+            ti.dir_snap_indexed_entries = ss.dir_snap_indexed_entries;
+            ti.base_scripted_gui_stale_ms = g_mod_tuner_base_stale_ms.load(std::memory_order_relaxed);
+            g_prev_tuner_sgui = sgui_c;
+            g_prev_tuner_pf   = wl.pathfind_calls;
+            g_prev_tuner_sup  = wl.supply_calls;
+            const auto mt = tune::GlobalModTuner().ObserveDay(ti);
+            SetDynamicScriptedGuiStaleMs(mt.effective_scripted_gui_stale_ms);
+        }
     }
 
     if (g_rec.load(std::memory_order_relaxed) && day_done) {
@@ -1256,6 +1265,7 @@ public:
         }
         g_prof_hoi4_base = ctx.hoi4_base;
         g_prof_sigs = *ctx.sigs;
+        g_hourly_hooked.store(true, std::memory_order_release);
         g_subphase_mask.store(monthly ? 1u : 0u, std::memory_order_release);
         g_month_timer_ready.store(monthly,std::memory_order_release);
         if (ctx.cfg && ctx.cfg->DeepPhaseProfilerEnabled()) {
@@ -1276,10 +1286,13 @@ public:
         const bool tuner_on = !cfg.startup_protection_unavailable &&
                               (cfg.preset == PresetMode::Turbo || cfg.preset == PresetMode::Balanced);
         g_mod_tuner_base_stale_ms.store(cfg.scripted_gui_stale_ms, std::memory_order_relaxed);
-        g_mod_tuner_enabled.store(tuner_on, std::memory_order_release);
+        const bool prev_tuner = g_mod_tuner_enabled.exchange(tuner_on, std::memory_order_release);
         if (!tuner_on) {
             SetDynamicScriptedGuiStaleMs(0u);
             tune::GlobalModTuner().Reset();
+            g_tuner_baselines_dirty.store(true, std::memory_order_release);
+        } else if (!prev_tuner) {
+            g_tuner_baselines_dirty.store(true, std::memory_order_release);
         }
         SetTelemetrySession(cfg.bench_recording,RuntimeConfig::PresetToString(cfg.preset),&cfg.bench_case,cfg.BenchDiagnostics());
     }
@@ -1406,6 +1419,10 @@ void SetTelemetrySession(bool enabled,const char* preset_name,const std::string*
 void SetTelemetryRecording(bool enabled,const char* preset_name) {
     // UI stop/rotation retains the current case tag; config supplies it explicitly.
     SetTelemetrySession(enabled,preset_name,nullptr);
+}
+
+bool IsTelemetryHourlyHooked() noexcept {
+    return g_hourly_hooked.load(std::memory_order_acquire);
 }
 
 LiveTelemetrySnapshot GetTelemetrySnapshot() noexcept {

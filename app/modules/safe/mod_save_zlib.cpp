@@ -253,7 +253,7 @@ HANDLE WINAPI DetourW32CreateFileW(LPCWSTR lpFileName, DWORD dwDesiredAccess, DW
     const bool allow_dir_snap = ((dwFlagsAndAttributes & FILE_FLAG_BACKUP_SEMANTICS) == 0u);
     const bool ds_boot = g_dir_snap_boot_phase.load(std::memory_order_relaxed) &&
                          g_dir_snap_active.load(std::memory_order_relaxed);
-    if (ds_boot && GetHourlyTickCount() >= 1u) [[unlikely]] {
+    if (ds_boot && (GetHourlyTickCount() >= 1u || (!IsTelemetryHourlyHooked() && IsInMainMenu()))) [[unlikely]] {
         NotifyDirSnapshotSimStarted();
     }
     if (is_write_or_mutate) {
@@ -318,7 +318,7 @@ BOOL WINAPI DetourW32GetFileAttributesExW(LPCWSTR lpFileName, GET_FILEEX_INFO_LE
     if (g_dir_snap_boot_phase.load(std::memory_order_relaxed) &&
         g_dir_snap_active.load(std::memory_order_relaxed) &&
         fInfoLevelId == GetFileExInfoStandard && lpFileName) {
-        if (GetHourlyTickCount() >= 1u) [[unlikely]] {
+        if (GetHourlyTickCount() >= 1u || (!IsTelemetryHourlyHooked() && IsInMainMenu())) [[unlikely]] {
             NotifyDirSnapshotSimStarted();
         } else {
             DirSnapFileMeta meta{};
@@ -1103,7 +1103,10 @@ public:
         g_async_write_active.store(want_aw, std::memory_order_release);
         const bool zng_ready = (mask & (1u << EventId(SaveEvent::DeflateInit))) != 0 &&
                                (mask & (1u << EventId(SaveEvent::Deflate))) != 0 &&
-                               (mask & (1u << EventId(SaveEvent::DeflateEnd))) != 0;
+                               (mask & (1u << EventId(SaveEvent::DeflateEnd))) != 0 &&
+                               (mask & (1u << EventId(SaveEvent::InflateInit))) != 0 &&
+                               (mask & (1u << EventId(SaveEvent::Inflate))) != 0 &&
+                               (mask & (1u << EventId(SaveEvent::InflateEnd))) != 0;
         g_stream_bridge_active.store(zng_ready &&
                                      cfg.ExperimentalSubhookEnabled(desc_, "sub_save_async_zlib", false),
                                      std::memory_order_release);

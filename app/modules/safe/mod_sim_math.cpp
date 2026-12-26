@@ -921,51 +921,66 @@ std::atomic<uint32_t> g_ai_pred_canary_ok{0};
 std::atomic<bool>     g_sim_record_stats{false};
 constexpr uint32_t    kWeatherCanaryThreshold = 64u;
 
+// Single-writer per-TID relaxed atomic counter: eliminates C++ data races with
+// cross-thread readers while compiling to plain loads/stores on x86-64.
+struct RelaxedCounter {
+    std::atomic<uint64_t> v{0};
+    RelaxedCounter& operator++() noexcept {
+        v.store(v.load(std::memory_order_relaxed) + 1u, std::memory_order_relaxed);
+        return *this;
+    }
+    RelaxedCounter& operator+=(uint64_t d) noexcept {
+        v.store(v.load(std::memory_order_relaxed) + d, std::memory_order_relaxed);
+        return *this;
+    }
+    operator uint64_t() const noexcept { return v.load(std::memory_order_relaxed); }
+};
+
 struct alignas(64) WeatherWorkerSlot {
     std::atomic<uint32_t> tid{0};
-    uint64_t hits{0};
-    uint64_t bypasses{0};
-    uint64_t tc_calls{0};
-    uint64_t tc_early_skips{0};
-    uint64_t tc_inline_evals{0};
-    uint64_t to_countries{0};
-    uint64_t to_fast_iters{0};
-    uint64_t to_skipped_zero_exp{0};
-    uint64_t to_dirty_delegates{0};
-    uint64_t ai_calls{0};
-    uint64_t ai_reordered{0};
-    uint64_t ai_skipped_inactive{0};
-    uint64_t mod_calls{0};
-    uint64_t mod_empty_skips{0};
-    uint64_t mod_hoisted_fast{0};
-    uint64_t mod_delegates{0};
-    uint64_t ai_task_calls{0};
-    uint64_t ai_task_empty_skips{0};
-    uint64_t ai_tasks_run{0};
-    uint64_t ai_thunk_devirt{0};
-    uint64_t ai_pred_calls{0};
-    uint64_t ai_pred_empty_skips{0};
-    uint64_t ai_pred_folded{0};
-    uint64_t ai_pred_filtered{0};
-    uint64_t ai_pred_tasks_run{0};
-    uint64_t pf_calls{0};
-    uint64_t pf_hits{0};
-    uint64_t pf_blocked_bitset{0};
-    uint64_t sup_calls{0};
-    uint64_t sup_dirty_marks{0};
-    uint64_t sup_merkle_skips{0};
-    uint64_t ai_cadence_full_runs{0};
-    uint64_t ai_cadence_coalesced{0};
-    uint64_t ai_v4_coalesced{0};
-    uint64_t ai_v6_coalesced{0};
-    uint64_t ai_pre_coalesced{0};
-    uint64_t sup_s11_skips{0};
-    uint64_t stock_mask_calls{0};
-    uint64_t stock_mask_zero_skips{0};
-    uint64_t stock_type_calls{0};
-    uint64_t stock_type_zero_skips{0};
-    uint64_t stock_match_calls{0};
-    uint64_t stock_match_fast_skips{0};
+    RelaxedCounter hits{};
+    RelaxedCounter bypasses{};
+    RelaxedCounter tc_calls{};
+    RelaxedCounter tc_early_skips{};
+    RelaxedCounter tc_inline_evals{};
+    RelaxedCounter to_countries{};
+    RelaxedCounter to_fast_iters{};
+    RelaxedCounter to_skipped_zero_exp{};
+    RelaxedCounter to_dirty_delegates{};
+    RelaxedCounter ai_calls{};
+    RelaxedCounter ai_reordered{};
+    RelaxedCounter ai_skipped_inactive{};
+    RelaxedCounter mod_calls{};
+    RelaxedCounter mod_empty_skips{};
+    RelaxedCounter mod_hoisted_fast{};
+    RelaxedCounter mod_delegates{};
+    RelaxedCounter ai_task_calls{};
+    RelaxedCounter ai_task_empty_skips{};
+    RelaxedCounter ai_tasks_run{};
+    RelaxedCounter ai_thunk_devirt{};
+    RelaxedCounter ai_pred_calls{};
+    RelaxedCounter ai_pred_empty_skips{};
+    RelaxedCounter ai_pred_folded{};
+    RelaxedCounter ai_pred_filtered{};
+    RelaxedCounter ai_pred_tasks_run{};
+    RelaxedCounter pf_calls{};
+    RelaxedCounter pf_hits{};
+    RelaxedCounter pf_blocked_bitset{};
+    RelaxedCounter sup_calls{};
+    RelaxedCounter sup_dirty_marks{};
+    RelaxedCounter sup_merkle_skips{};
+    RelaxedCounter ai_cadence_full_runs{};
+    RelaxedCounter ai_cadence_coalesced{};
+    RelaxedCounter ai_v4_coalesced{};
+    RelaxedCounter ai_v6_coalesced{};
+    RelaxedCounter ai_pre_coalesced{};
+    RelaxedCounter sup_s11_skips{};
+    RelaxedCounter stock_mask_calls{};
+    RelaxedCounter stock_mask_zero_skips{};
+    RelaxedCounter stock_type_calls{};
+    RelaxedCounter stock_type_zero_skips{};
+    RelaxedCounter stock_match_calls{};
+    RelaxedCounter stock_match_fast_skips{};
 };
 constexpr size_t kWeatherWorkers = 64;
 WeatherWorkerSlot g_weather_workers[kWeatherWorkers]{};
@@ -1069,7 +1084,9 @@ uint64_t __fastcall DetourProvincePathfind(uint64_t a1, uint64_t a2, uint64_t a3
     // Strike #3 tax removal: avoid allocating/zeroing 16 KiB HierarchicalBitset3Level
     // on every pathfind call since we delegate 100% losslessly to g_orig_pathfind.
     const uint32_t mask = g_sim_mask.load(std::memory_order_relaxed);
-    if ((mask & 512u) && g_sim_record_stats.load(std::memory_order_relaxed)) {
+    // Always track pf_calls when pathfind hook is active so auto_tuner behavior
+    // does not depend on whether diagnostic recording is enabled.
+    if (mask & 512u) {
         if (auto* w = ClaimWeatherWorker()) ++w->pf_calls;
     } else if (mask & 2u) {
         g_sim_bypasses[1].add(1u);
@@ -1386,11 +1403,34 @@ void __fastcall DetourSupplyS02Execute(void* task) {
     LONG start = InterlockedExchangeAdd(cursor, chunk);
     while (start < total) {
         const int32_t end = ((start + chunk) < total) ? (start + chunk) : total;
-        const bool do_canary = (g_sup_deep_canary_ok[0].load(std::memory_order_relaxed) < 64u);
+        const bool tripped_now = (g_sup_deep_tripped_mask.load(std::memory_order_relaxed) & 1u) != 0u;
+        const bool do_canary = !tripped_now && (g_sup_deep_canary_ok[0].load(std::memory_order_relaxed) < 64u);
         bool mismatch = false;
         for (int32_t i = start; i < end; ++i) {
             const int32_t pid = prov_ids[i];
             const uint8_t* prov = provs[pid];
+            if (tripped_now) [[unlikely]] {
+                int64_t ref_acc = 0x186A0LL;
+                if (const uint8_t* pm = g_fn_s02_prov_w(wsys, pid)) {
+                    int64_t tmp = 0;
+                    ref_acc += *g_fn_s02_mod_get(pm + 0x10u, &tmp, 0x236);
+                }
+                if (const void* ctrl = *reinterpret_cast<const void* const*>(prov + 0xC0u)) {
+                    int64_t tmp = 0;
+                    ref_acc += *g_fn_s02_ctry_mod(ctrl, &tmp, prov + 0x188u, 0x236, nullptr, 0, nullptr);
+                }
+                if (const uint8_t* reg = *reinterpret_cast<const uint8_t* const*>(prov + 0xC8u)) {
+                    int32_t rid = 0;
+                    std::memcpy(&rid, reg + 0x60u, 4);
+                    if (const uint8_t* rm = g_fn_s02_reg_w(wsys, rid)) {
+                        int64_t tmp = 0;
+                        ref_acc += *g_fn_s02_mod_get(rm + 0x10u, &tmp, 0x236);
+                    }
+                }
+                *reinterpret_cast<int64_t*>(out_base + static_cast<size_t>(pid) * 32u) =
+                    ClampSupplyS02Weather(ref_acc);
+                continue;
+            }
             int64_t acc = 0x186A0LL;
             if (pid >= 0 && pid < w_prov_cnt && w_prov_base) {
                 const uint8_t* mod = w_prov_base + static_cast<size_t>(pid) * 0x180u + 0x48u + 0x10u;
@@ -1479,10 +1519,10 @@ void __fastcall DetourSupplyS02Execute(void* task) {
         if (do_canary) [[unlikely]] {
             if (mismatch) {
                 g_sup_deep_tripped_mask.fetch_or(1u, std::memory_order_release);
-                log::Warn("[SIM_MATH] supply_deep S02 canary mismatch -> fail-closed bypass");
-                break;
+                log::Warn("[SIM_MATH] supply_deep S02 canary mismatch -> finishing remaining chunks via reference path");
+            } else {
+                g_sup_deep_canary_ok[0].fetch_add(1u, std::memory_order_relaxed);
             }
-            g_sup_deep_canary_ok[0].fetch_add(1u, std::memory_order_relaxed);
         }
         if (end >= total) break;
         start = InterlockedExchangeAdd(cursor, chunk);
@@ -2374,7 +2414,7 @@ void __fastcall DetourParForAiFast(void* range_desc, void* functor, void* r8, vo
                 std::memcpy(&tag, ctry + 0x08, 4);
                 std::memcpy(&n_states, ctry + 0x484, 4);
                 std::memcpy(&n_units, ctry + 0x29C, 4);
-                const uint8_t is_maj = g_ai_off_is_major ? ctry[g_ai_off_is_major] : 0u;
+                const uint8_t is_maj = g_ai_off_is_major ? ctry[g_ai_off_is_major] : 1u;
                 // VERIFIED hoi4.exe 0x001F8860: returns 1 for AI, 0 for human player!
                 const bool is_ai = (g_fn_is_ai(gs, ctry + 0x08) != 0u);
                 bool has_war = false, has_exiled = false;
@@ -2785,6 +2825,7 @@ static void ResolveAiCadenceTargets(uintptr_t base, const sig::Hoi4Signatures& s
         }
     }
     const bool ok = (g_fn_is_ai != nullptr && g_fn_has_war != nullptr &&
+                     g_ai_off_is_major != 0u &&
                      g_country_ai_vtbl_addr != 0u && g_addr_ai_hourly_cb != 0u &&
                      g_addr_ai_subtick_cb != 0u && g_ai_p_gs_ptr != 0u);
     g_ai_cadence_resolved.store(ok, std::memory_order_release);
@@ -3403,7 +3444,8 @@ public:
         if (cfg.SubhookEnabled(desc_, "sub_sim_stockpile_fast",
                                cfg.preset == PresetMode::Balanced || cfg.preset == PresetMode::Turbo))
                                                                                     mask |= 65536u;
-        g_ai_cadence_active.store(cfg.SmartAiCadenceEnabled() &&
+        g_ai_cadence_active.store(cfg.ShouldModuleBeEnabled(desc_) &&
+                                  cfg.SmartAiCadenceEnabled() &&
                                   g_ai_cadence_resolved.load(std::memory_order_acquire),
                                   std::memory_order_release);
         const bool want_sup_deep = (cfg.preset != PresetMode::VanillaBypass) &&

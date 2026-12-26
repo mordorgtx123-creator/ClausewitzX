@@ -100,6 +100,11 @@ enum class ScopeResult : std::uint8_t { NotApplied, AppliedRestored, RestoreFail
 ScopeResult RunOwnThreadWithPreference(const CpuPolicy&,void (*work)(void*) noexcept,void* context) noexcept;
 ScopeResult RunOwnProcessWithoutEcoQos(void (*work)(void*) noexcept,void* context) noexcept;
 // Session-scoped dynamic EcoQoS toggle (GetProcAddress, fail-safe on older Windows).
+enum class EcoQosOwner : std::uint32_t {
+    Threadpool   = 1u << 0,
+    LptScheduler = 1u << 1,
+};
+bool SetEcoQosDisableRequest(EcoQosOwner owner, bool want_disabled) noexcept;
 bool DisableProcessEcoQosDynamic() noexcept;
 bool RestoreProcessEcoQosDynamic() noexcept;
 } // namespace turbo::hw

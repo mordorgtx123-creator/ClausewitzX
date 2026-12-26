@@ -239,27 +239,84 @@ if ($Uninstall) {
     $toRemove = New-Object System.Collections.Generic.List[string]
     if ($owned) {
         $toRemove.Add($DstCore)
-        $toRemove.Add($MarkerPath)
         $toRemove.Add($DstVersion)
+        $toRemove.Add($MarkerPath)
     }
     if ($ownedLeg) {
         $toRemove.Add($LegacyCore)
-        $toRemove.Add($LegacyMarker)
         if (-not $owned) { $toRemove.Add($DstVersion) }
+        $toRemove.Add($LegacyMarker)
     }
-    foreach ($f in ($toRemove | Select-Object -Unique)) {
-        if (Test-Path -LiteralPath $f -PathType Leaf) {
-            Remove-Item -LiteralPath $f -Force
-            Write-Host "Removed: $f"
+    $uniqueRemove = @($toRemove | Select-Object -Unique)
+    $restoreBak = Test-Path -LiteralPath $DstBak -PathType Leaf
+    $workRoot = Join-Path $DataRoot 'updates\transactions'
+    $snapshot = Join-Path $workRoot ([guid]::NewGuid().ToString('N'))
+    [void][IO.Directory]::CreateDirectory($snapshot)
+    $saved = @{}
+    $origHash = @{}
+    $rollbackFailed = $false
+    $allTargets = @($uniqueRemove)
+    if ($restoreBak) { $allTargets += $DstBak }
+    $allTargets = @($allTargets | Select-Object -Unique)
+    try {
+        foreach ($f in $allTargets) {
+            $h = ExistingHash $f
+            $origHash[$f] = $h
+            if ($h) {
+                $bakCopy = Join-Path $snapshot ([guid]::NewGuid().ToString('N') + '_' + [IO.Path]::GetFileName($f))
+                [IO.File]::Copy($f, $bakCopy, $false)
+                if ((ExistingHash $bakCopy) -cne $h) { throw "Snapshot verification failed: $f" }
+                $saved[$f] = $bakCopy
+            }
         }
-    }
-    if (Test-Path -LiteralPath $DstBak -PathType Leaf) {
-        Move-Item -LiteralPath $DstBak -Destination $DstVersion -Force
-        Write-Host "Restored backup: $DstBak -> $DstVersion" -ForegroundColor Green
-    }
-    if ((Test-Path -LiteralPath $DstPlugins -PathType Container) -and
-        ((Get-ChildItem -LiteralPath $DstPlugins -Force | Measure-Object).Count -eq 0)) {
-        Remove-Item -LiteralPath $DstPlugins -Force
+        try {
+            foreach ($f in $uniqueRemove) {
+                if (Test-Path -LiteralPath $f -PathType Leaf) {
+                    Remove-Item -LiteralPath $f -Force
+                }
+            }
+            if ($restoreBak) {
+                [IO.File]::Copy($saved[$DstBak], $DstVersion, $true)
+                if ((ExistingHash $DstVersion) -cne $origHash[$DstBak]) {
+                    throw "Backup restore hash mismatch: $DstVersion"
+                }
+                Remove-Item -LiteralPath $DstBak -Force
+            }
+        } catch {
+            $cause = $_.Exception.Message
+            $rbErrors = @()
+            foreach ($f in $allTargets) {
+                try {
+                    $cur = ExistingHash $f
+                    if ($cur -ceq $origHash[$f]) { continue }
+                    if ($origHash[$f]) {
+                        [IO.File]::Copy($saved[$f], $f, $true)
+                        if ((ExistingHash $f) -cne $origHash[$f]) { throw "Rollback hash mismatch: $f" }
+                    } elseif (Test-Path -LiteralPath $f -PathType Leaf) {
+                        Remove-Item -LiteralPath $f -Force
+                    }
+                } catch { $rbErrors += $_.Exception.Message }
+            }
+            if ($rbErrors.Count -gt 0) {
+                $rollbackFailed = $true
+                throw "Uninstall failed ($cause). Rollback FAILED. Snapshot kept at $snapshot. $($rbErrors -join ' / ')"
+            }
+            throw "Uninstall failed ($cause). Rollback verified; existing installation retained."
+        }
+        foreach ($f in $uniqueRemove) {
+            if ($origHash[$f]) { Write-Host "Removed: $f" }
+        }
+        if ($restoreBak) {
+            Write-Host "Restored backup: $DstBak -> $DstVersion" -ForegroundColor Green
+        }
+        if ((Test-Path -LiteralPath $DstPlugins -PathType Container) -and
+            ((Get-ChildItem -LiteralPath $DstPlugins -Force | Measure-Object).Count -eq 0)) {
+            Remove-Item -LiteralPath $DstPlugins -Force
+        }
+    } finally {
+        if (-not $rollbackFailed -and (Test-Path -LiteralPath $snapshot -PathType Container)) {
+            Remove-Item -LiteralPath $snapshot -Recurse -Force -ErrorAction SilentlyContinue
+        }
     }
     Write-Host "Uninstall complete. User settings/logs retained at: $DataRoot" -ForegroundColor Green
     exit 0

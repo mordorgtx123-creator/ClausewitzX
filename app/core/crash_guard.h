@@ -49,6 +49,8 @@ public:
 
     // Called on clean shutdown or after 45s stabilization timer.
     bool MarkStable();
+    // Called on clean window destroy when no unhandled exception occurred.
+    void MarkCleanExitIfNoException() noexcept;
 
     bool IsQuarantined(const std::string& module_id) const;
     bool IsSafeFallbackActive() const; // synchronized with persistence/reset

@@ -47,7 +47,8 @@ bool ShouldRunParticleUpdate(bool active, bool speed5, bool idle_150ms,
                              uint64_t frame_seq, float cam_height,
                              double accum_dt, double& out_clamped_dt) noexcept {
     if (!active || !speed5 || !idle_150ms) {
-        out_clamped_dt = std::clamp(accum_dt, 0.0, 0.10);
+        // Preserve native dt untouched when inactive / outside idle Speed 5.
+        out_clamped_dt = accum_dt;
         return true;
     }
     const uint64_t stride = (cam_height > 450.0f) ? 3u : 2u;
@@ -62,9 +63,14 @@ bool ShouldRunParticleUpdate(bool active, bool speed5, bool idle_150ms,
 bool ShouldRunAudioUpdate(bool active, bool speed5, bool input_recent,
                           uint32_t& parity, double dt, double& acc_dt,
                           double& out_effective_dt) noexcept {
+    if (!active || !speed5 || input_recent) {
+        // Preserve native dt untouched when inactive / outside idle Speed 5.
+        out_effective_dt = dt + acc_dt;
+        acc_dt = 0.0;
+        return true;
+    }
     const double safe_dt = (dt > 0.0 && std::isfinite(dt)) ? dt : 0.0;
-    if (active && speed5 && !input_recent && safe_dt > 0.0 && safe_dt < 0.08 &&
-        (acc_dt + safe_dt) <= 0.10) {
+    if (safe_dt > 0.0 && safe_dt < 0.08 && (acc_dt + safe_dt) <= 0.10) {
         parity ^= 1u;
         if (parity == 1u) {
             acc_dt += safe_dt;
@@ -149,6 +155,12 @@ void __fastcall DetourEntityMgrUpdate(void* mgr, double dt, void** cameras, int 
 void __fastcall DetourParticleUpdate(void* mgr, double dt, const float* cam_pos, const float* cam_dir) {
     g_ra_anim_calls.fetch_add(1u, std::memory_order_relaxed);
     const bool active = g_ra_active.load(std::memory_order_relaxed);
+    if (!active) {
+        const double eff = dt + g_part_accum_dt;
+        g_part_accum_dt = 0.0;
+        g_orig_particle_upd(mgr, eff, cam_pos, cam_dir);
+        return;
+    }
     const uint64_t now_ms = NowTickMs();
     const uint64_t last_in = GetLastUserInputMs();
     const bool idle_150ms = (last_in == 0u) || (now_ms >= last_in && (now_ms - last_in) >= 150u);
@@ -167,6 +179,12 @@ void __fastcall DetourParticleUpdate(void* mgr, double dt, const float* cam_pos,
 void __fastcall DetourAudioUpdate(void* mgr, double dt, void* a3, int32_t a4, int32_t a5) {
     g_ra_audio_calls.fetch_add(1u, std::memory_order_relaxed);
     const bool active = g_ra_active.load(std::memory_order_relaxed);
+    if (!active) {
+        const double eff = dt + g_audio_accum_dt;
+        g_audio_accum_dt = 0.0;
+        g_orig_audio_upd(mgr, eff, a3, a4, a5);
+        return;
+    }
     const uint64_t now_ms = NowTickMs();
     const uint64_t last_in = GetLastUserInputMs();
     const bool input_recent = (last_in != 0u && now_ms >= last_in && (now_ms - last_in) < 150u);

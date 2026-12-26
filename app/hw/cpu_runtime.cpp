@@ -190,6 +190,7 @@ ScopeResult RunOwnProcessWithoutEcoQos(void(*work)(void*) noexcept,void* context
 
 namespace {
 std::atomic<bool> g_ecoqos_overridden{false};
+std::atomic<std::uint32_t> g_ecoqos_owners{0u};
 PROCESS_POWER_THROTTLING_STATE g_ecoqos_saved{};
 }
 
@@ -225,5 +226,18 @@ bool RestoreProcessEcoQosDynamic() noexcept {
     const auto set = reinterpret_cast<SetFn>(reinterpret_cast<void*>(GetProcAddress(k, "SetProcessInformation")));
     if (!set) return false;
     return set(GetCurrentProcess(), ProcessPowerThrottling, &g_ecoqos_saved, sizeof(g_ecoqos_saved)) != FALSE;
+}
+
+bool SetEcoQosDisableRequest(EcoQosOwner owner, bool want_disabled) noexcept {
+    const std::uint32_t bit = static_cast<std::uint32_t>(owner);
+    if (want_disabled) {
+        g_ecoqos_owners.fetch_or(bit, std::memory_order_acq_rel);
+        return DisableProcessEcoQosDynamic();
+    }
+    const std::uint32_t remaining = g_ecoqos_owners.fetch_and(~bit, std::memory_order_acq_rel) & ~bit;
+    if (remaining == 0u) {
+        return RestoreProcessEcoQosDynamic();
+    }
+    return true;
 }
 } // namespace turbo::hw

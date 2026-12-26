@@ -37,6 +37,8 @@ void Write(Level lvl, const std::string& msg);
 void Info(const std::string& msg);
 void Warn(const std::string& msg);
 void Error(const std::string& msg);
+// Lock-free, allocation-free write for unhandled exception filters.
+void WriteCrashSafe(const char* msg) noexcept;
 bool Flush(); // false includes an OS flush failure; accepted bytes are not sent twice
 bool Shutdown();
 

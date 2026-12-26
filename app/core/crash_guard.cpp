@@ -30,8 +30,8 @@ using FnMiniDumpWriteDump = BOOL(WINAPI*)(HANDLE, DWORD, HANDLE, MINIDUMP_TYPE,
                                           PMINIDUMP_USER_STREAM_INFORMATION,
                                           PMINIDUMP_CALLBACK_INFORMATION);
 
-void WriteCrashDumpSafe(EXCEPTION_POINTERS* ep) {
-    if (!g_minidumps_enabled.load(std::memory_order_relaxed)) return;
+bool WriteCrashDumpSafe(EXCEPTION_POINTERS* ep) {
+    if (!g_minidumps_enabled.load(std::memory_order_relaxed)) return false;
     // Resolve from Windows itself, never from the game/current directory.
     // Use an absolute name as well as a constrained dependency search. If the
     // trusted path cannot be obtained, skip this optional diagnostic.
@@ -40,12 +40,12 @@ void WriteCrashDumpSafe(EXCEPTION_POINTERS* ep) {
     constexpr auto capacity=sizeof(system_component)/sizeof(system_component[0]);
     constexpr auto leaf_size=sizeof(leaf)/sizeof(leaf[0]);
     const UINT n=GetSystemDirectoryW(system_component,static_cast<UINT>(capacity));
-    if(n==0||n>capacity-leaf_size)return;
+    if(n==0||n>capacity-leaf_size)return false;
     std::copy_n(leaf,leaf_size,system_component+n);
     HMODULE dbg = LoadLibraryExW(system_component,nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32);
-    if (!dbg) return;
+    if (!dbg) return false;
     auto fn = reinterpret_cast<FnMiniDumpWriteDump>(reinterpret_cast<void*>(GetProcAddress(dbg, "MiniDumpWriteDump")));
-    if (!fn) return;
+    if (!fn) return false;
 
     storage::EnsureDirectories();
     SYSTEMTIME st{};
@@ -57,14 +57,14 @@ void WriteCrashDumpSafe(EXCEPTION_POINTERS* ep) {
 
     HANDLE hf = CreateFileW(dump_path.c_str(), GENERIC_WRITE, 0, nullptr,
                             CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (hf != INVALID_HANDLE_VALUE) {
-        MINIDUMP_EXCEPTION_INFORMATION mei{};
-        mei.ThreadId = GetCurrentThreadId();
-        mei.ExceptionPointers = ep;
-        mei.ClientPointers = FALSE;
-        fn(GetCurrentProcess(), GetCurrentProcessId(), hf, MiniDumpNormal, &mei, nullptr, nullptr);
-        CloseHandle(hf);
-    }
+    if (hf == INVALID_HANDLE_VALUE) return false;
+    MINIDUMP_EXCEPTION_INFORMATION mei{};
+    mei.ThreadId = GetCurrentThreadId();
+    mei.ExceptionPointers = ep;
+    mei.ClientPointers = FALSE;
+    const BOOL ok = fn(GetCurrentProcess(), GetCurrentProcessId(), hf, MiniDumpNormal, &mei, nullptr, nullptr);
+    CloseHandle(hf);
+    return ok != FALSE;
 }
 
 LONG WINAPI TurboUnhandledExceptionFilter(EXCEPTION_POINTERS* ep) {
@@ -92,18 +92,19 @@ LONG WINAPI TurboUnhandledExceptionFilter(EXCEPTION_POINTERS* ep) {
         }
     }
 
-    // Compact stack trace into logger
+    // Lock-free crash-safe log line (never acquires logger mutex — avoids deadlock).
     void* frames[16]{};
     const USHORT captured = CaptureStackBackTrace(0, 16, frames, nullptr);
     char msg[512]{};
     std::snprintf(msg, sizeof(msg),
-                  "UNHANDLED EXCEPTION code=0x%08lX addr=%s module=%s frames=%u",
+                  "[CRASH] UNHANDLED EXCEPTION code=0x%08lX addr=%s module=%s frames=%u",
                   static_cast<unsigned long>(code), addr_buf,
                   mod_buf[0] ? mod_buf : "unknown", static_cast<unsigned>(captured));
-    log::Error(msg);
-    log::Flush();
+    log::WriteCrashSafe(msg);
 
-    // Update crash_guard.json synchronously if possible
+    const bool dump_ok = WriteCrashDumpSafe(ep);
+
+    // Update crash_guard.json synchronously if possible with accurate dump status.
     if (!g_active_guard_path.empty()) {
         std::string raw;
         json::Value root = json::Value::MakeObject();
@@ -115,14 +116,12 @@ LONG WINAPI TurboUnhandledExceptionFilter(EXCEPTION_POINTERS* ep) {
                       static_cast<unsigned long>(code), mod_buf[0] ? mod_buf : "unknown");
         root.Set("in_progress", json::Value::MakeBool(true));
         root.Set("had_real_exception", json::Value::MakeBool(true));
-        root.Set("last_exit_kind", json::Value::MakeString("REAL_EXCEPTION_MINIDUMP"));
+        root.Set("last_exit_kind", json::Value::MakeString(dump_ok ? "REAL_EXCEPTION_MINIDUMP" : "REAL_EXCEPTION_NO_DUMP"));
         root.Set("last_crash_reason", json::Value::MakeString(reason));
         root.Set("last_crash_addr", json::Value::MakeString(addr_buf));
         root.Set("last_crash_module", json::Value::MakeString(mod_buf));
         storage::WriteTextAtomicW(g_active_guard_path, json::Dump(root, true));
     }
-
-    WriteCrashDumpSafe(ep);
 
     if (g_prev_filter) {
         return g_prev_filter(ep);
@@ -271,7 +270,10 @@ CrashGuardState CrashGuard::BeginSession(const std::string& exe_sha256,
         if(state_.consecutive_crashes<UINT32_MAX)++state_.consecutive_crashes;
 
         if (state_.had_real_exception) {
-            state_.last_exit_kind = "REAL_EXCEPTION_MINIDUMP";
+            if (state_.last_exit_kind != "REAL_EXCEPTION_MINIDUMP" &&
+                state_.last_exit_kind != "REAL_EXCEPTION_NO_DUMP") {
+                state_.last_exit_kind = "REAL_EXCEPTION_NO_DUMP";
+            }
         } else {
             state_.last_exit_kind = "UNCLEAN_EXIT_NO_DUMP";
         }
@@ -287,7 +289,7 @@ CrashGuardState CrashGuard::BeginSession(const std::string& exe_sha256,
             if(state_.had_real_exception)state_.safe_fallback_active=true;
             if (state_.last_crash_reason.empty()) {
                 state_.last_crash_reason = state_.had_real_exception
-                    ? "REAL_EXCEPTION_MINIDUMP: unhandled exception on previous launch"
+                    ? (state_.last_exit_kind + ": unhandled exception on previous launch")
                     : "UNCLEAN_EXIT_NO_DUMP: process ended before 45s stability window without unhandled exception";
             }
         }
@@ -323,6 +325,18 @@ bool CrashGuard::MarkStable() {
         s.in_progress=false;s.had_real_exception=false;s.consecutive_crashes=0;
         s.last_exit_kind="CLEAN";s.last_crash_reason.clear();s.last_crash_addr.clear();s.last_crash_module.clear();
     },[&]{return SaveUnlocked();});
+}
+
+void CrashGuard::MarkCleanExitIfNoException() noexcept {
+    try {
+        std::lock_guard<std::mutex> lk(g_cg_mu);
+        if (state_.had_real_exception || !state_.in_progress) return;
+        (void)PersistCrashProtection(state_, [](CrashGuardState& s) {
+            s.in_progress = false;
+            s.consecutive_crashes = 0;
+            s.last_exit_kind = "CLEAN";
+        }, [&] { return SaveUnlocked(); });
+    } catch (...) {}
 }
 
 bool CrashGuard::IsQuarantined(const std::string& module_id) const {

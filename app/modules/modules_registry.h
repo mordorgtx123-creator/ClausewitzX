@@ -18,6 +18,7 @@ constexpr int NextFastStreak(int streak,uint64_t prev,uint64_t now) noexcept {
 }
 void NotifyHourlyTickTiming(double hour_ms, double day_ms, bool is_midnight) noexcept;
 uint64_t GetHourlyTickCount() noexcept;
+bool IsTelemetryHourlyHooked() noexcept;
 bool IsInHourlyTick() noexcept;
 bool IsSpeed5Active() noexcept;
 bool InstallMainMenuObserver(uintptr_t base, const sig::Hoi4Signatures& sigs);

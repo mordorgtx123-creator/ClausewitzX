@@ -583,17 +583,19 @@ void SyncModulesAndCrashGuard(const char* phase) {
     g_only_active.store(nullptr,std::memory_order_release);
     g_diag_preset.store(g_cfg.preset,std::memory_order_release);
     const char* single=nullptr;unsigned active_optimizations=0;
-    if (g_cfg.startup_protection_unavailable || (g_cfg.preset==turbo::PresetMode::VanillaBypass && g_baseline_dirty)) {
+    const bool safe_fallback = g_crash_guard.IsSafeFallbackActive();
+    if (g_cfg.startup_protection_unavailable || safe_fallback ||
+        (g_cfg.preset==turbo::PresetMode::VanillaBypass && g_baseline_dirty)) {
         g_cfg.bench_recording=false;
     }
     turbo::modules::SetBypassNeedsRestart(g_baseline_dirty);
     auto hw_snap = g_hw_scanner.GetSnapshot();
     turbo::hw::BindMeasuredImage(hw_snap,g_pe.Identity().sha256_hex);
-    const bool safe_fallback = g_crash_guard.IsSafeFallbackActive();
     turbo::modules::SetDx11StateCacheEnabled(!safe_fallback && g_cfg.Dx11StateCacheEnabled());
     turbo::modules::SetDx11SmartVsyncEnabled(!safe_fallback && g_cfg.Dx11SmartVsyncEnabled());
     turbo::modules::SetDx11StateCacheCounting(g_cfg.BenchDiagnostics() || g_cfg.XrayDiagEnabled());
-    const bool want_r2d_cull = !safe_fallback && (g_cfg.preset != turbo::PresetMode::VanillaBypass) &&
+    const bool want_r2d_cull = !safe_fallback && !g_cfg.startup_protection_unavailable &&
+        (g_cfg.preset != turbo::PresetMode::VanillaBypass) &&
         (g_cfg.module_overrides.count("sub_render_2d_cull") == 0u || g_cfg.module_overrides.at("sub_render_2d_cull"));
     // Only startup or an explicit reapply may install hooks after a guard reset.
     if (!safe_fallback && !g_cfg.startup_protection_unavailable && !g_render_hooks_attempted) {
@@ -806,8 +808,9 @@ void InitCoreInternal() {
         if(guard.Stale())turbo::log::Warn("[GUARD] hardware changed: previous recommendations are stale");
     }else if(!prior_guard_missing)g_cfg.startup_protection_unavailable=true;
     if(g_cfg.startup_protection_unavailable){
-        g_cfg.preset=turbo::PresetMode::VanillaBypass;g_cfg.bench_recording=false;
-        turbo::log::Warn("[GUARD] Startup protection/config unavailable; existing files retained, no optimizer admission.");
+        // Do NOT overwrite g_cfg.preset so saving language/update settings preserves user's preset.
+        g_cfg.bench_recording=false;
+        turbo::log::Warn("[GUARD] Startup protection/config unavailable; existing files and preset retained, no optimizer admission.");
     }
     turbo::log::Info("[GUARD] Live workload build/save/protocol not attested; timing comparisons are diagnostic only.");
 
@@ -876,6 +879,7 @@ void InitCoreInternal() {
     octx.exe_sha256 = g_pe.Identity().sha256_hex;
     octx.on_apply_config = &ApplyCurrentConfigToModules;
     octx.on_reset_health=&ResetHealth;octx.on_poll_health=&PollGuard;
+    turbo::ui::SetCleanExitCallback([]() noexcept { g_crash_guard.MarkCleanExitIfNoException(); });
     turbo::ui::BindOverlayContext(octx);
     turbo::ui::InstallDx11Hook();
 

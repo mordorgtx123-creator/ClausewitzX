@@ -310,9 +310,10 @@ public:
         constexpr char kReviewedImage[] =
             "7c0be4eabf7dff4b9f0196850587325668f383180ae27a6d50623ce307683ecf";
         const bool reviewed_build = ctx.hw && ctx.hw->exe_sha256 == kReviewedImage;
+        const bool allow_unreviewed = ctx.cfg->preset == PresetMode::Custom && ctx.cfg->allow_experimental;
         const bool cpu_ready = ctx.hw && ctx.hw->topology_reported && ctx.hw->cpu_signature != 0 &&
                                !ctx.hw->exe_sha256.empty();
-        if (!reviewed_build && !cpu_ready) {
+        if (!reviewed_build && !(allow_unreviewed && cpu_ready)) {
             const auto reason=RejectedStartupHardwareStatus(ctx.hw);
             set_status(reason,RejectedStartupHardwareDetail(ctx.hw));
             return false;
@@ -358,7 +359,8 @@ public:
                 std::memory_order_relaxed);
         }
         const bool eco_off = ctx.cfg->SubhookEnabled(desc_, "sub_lpt_ecoqos", true)
-            ? hw::DisableProcessEcoQosDynamic() : false;
+            ? hw::SetEcoQosDisableRequest(hw::EcoQosOwner::Threadpool, true)
+            : (void(hw::SetEcoQosDisableRequest(hw::EcoQosOwner::Threadpool, false)), false);
         g_ecoqos_disabled.store(eco_off, std::memory_order_release);
         set_status(ModuleStatus::Active, eco_off
             ? "EcoQoS disabled + ParFor barrier spin-wait ready"
@@ -383,9 +385,10 @@ public:
         g_barrier_spin_active.store(spin_on, std::memory_order_release);
         g_spin_counting.store(cfg.bench_recording ? cfg.BenchDiagnostics() : perf::Enabled(), std::memory_order_relaxed);
         if (active && cfg.SubhookEnabled(desc_, "sub_lpt_ecoqos", true)) {
-            g_ecoqos_disabled.store(hw::DisableProcessEcoQosDynamic(), std::memory_order_release);
+            g_ecoqos_disabled.store(hw::SetEcoQosDisableRequest(hw::EcoQosOwner::Threadpool, true),
+                                    std::memory_order_release);
         } else {
-            (void)hw::RestoreProcessEcoQosDynamic();
+            (void)hw::SetEcoQosDisableRequest(hw::EcoQosOwner::Threadpool, false);
             g_ecoqos_disabled.store(false, std::memory_order_release);
         }
         const bool want_1ms = active && (cfg.preset != PresetMode::VanillaBypass) &&
@@ -417,7 +420,7 @@ public:
         g_normal_cap.store(0, std::memory_order_relaxed);
         g_barrier_spin_active.store(false, std::memory_order_release);
         SetTimer1msActive(false);
-        (void)hw::RestoreProcessEcoQosDynamic();
+        (void)hw::SetEcoQosDisableRequest(hw::EcoQosOwner::Threadpool, false);
         g_ecoqos_disabled.store(false, std::memory_order_release);
     }
 };

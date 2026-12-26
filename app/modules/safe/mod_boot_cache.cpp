@@ -22,6 +22,7 @@
 
 #if !defined(TURBO_PURE_UNIT_TESTS) || !TURBO_PURE_UNIT_TESTS
 #include "../hook_manager.h"
+#include "../../core/json_mini.h"
 #include "../../core/logger.h"
 #include "../../core/storage.h"
 #include "../../sig/pe_view.h"
@@ -536,6 +537,181 @@ bool ResolveNavalBuildRva(const sig::PeView& pe, uint32_t& out_build) noexcept {
     return false;
 }
 
+bool NormalizeModPath(std::wstring p, const std::wstring& pdx_dir, std::wstring& out) noexcept {
+    if (p.empty()) return false;
+    for (wchar_t& c : p) {
+        if (c == L'/') c = L'\\';
+    }
+    const bool is_abs = (p.size() >= 3u && p[1] == L':' && p[2] == L'\\') ||
+                        (p.size() >= 2u && p[0] == L'\\' && p[1] == L'\\');
+    if (!is_abs) {
+        std::wstring base = pdx_dir;
+        if (!base.empty() && base.back() != L'\\') base.push_back(L'\\');
+        p = base + p;
+    }
+    while (p.size() > 3u && p.back() == L'\\') p.pop_back();
+    out = std::move(p);
+    return true;
+}
+
+bool IsInsideRootNoCase(const std::wstring& path, const std::wstring& root) noexcept {
+    if (path.size() < root.size()) return false;
+    if (_wcsnicmp(path.c_str(), root.c_str(), root.size()) != 0) return false;
+    return path.size() == root.size() || path[root.size()] == L'\\';
+}
+
+bool ExtractQuotedModField(const std::string& text, const char* key, std::string& out) {
+    out.clear();
+    const size_t klen = std::strlen(key);
+    size_t line_start = 0;
+    while (line_start < text.size()) {
+        size_t line_end = text.find('\n', line_start);
+        if (line_end == std::string::npos) line_end = text.size();
+        size_t i = line_start;
+        while (i < line_end && (text[i] == ' ' || text[i] == '\t' || text[i] == '\r')) ++i;
+        if (i < line_end && text[i] != '#' &&
+            (line_end - i) > klen &&
+            std::memcmp(text.data() + i, key, klen) == 0) {
+            size_t j = i + klen;
+            while (j < line_end && (text[j] == ' ' || text[j] == '\t')) ++j;
+            if (j < line_end && text[j] == '=') {
+                ++j;
+                while (j < line_end && (text[j] == ' ' || text[j] == '\t')) ++j;
+                if (j < line_end && text[j] == '"') {
+                    ++j;
+                    const size_t close = text.find('"', j);
+                    if (close != std::string::npos && close <= line_end) {
+                        out.assign(text.data() + j, close - j);
+                        return true;
+                    }
+                }
+            }
+        }
+        line_start = (line_end < text.size()) ? (line_end + 1u) : line_end;
+    }
+    return false;
+}
+
+bool HashExternalDirectoryMetadata(const std::wstring& root_dir, uint64_t& elo, uint64_t& ehi,
+                                   uint64_t& mlo, uint64_t& mhi, size_t& file_budget) noexcept {
+    WIN32_FILE_ATTRIBUTE_DATA rfad{};
+    if (!GetFileAttributesExW(root_dir.c_str(), GetFileExInfoStandard, &rfad) ||
+        (rfad.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != FILE_ATTRIBUTE_DIRECTORY) {
+        return false;
+    }
+    std::vector<std::wstring> stack;
+    stack.push_back(root_dir);
+    while (!stack.empty()) {
+        std::wstring dir = std::move(stack.back());
+        stack.pop_back();
+        std::wstring pat = dir;
+        if (!pat.empty() && pat.back() != L'\\') pat.push_back(L'\\');
+        pat.push_back(L'*');
+
+        WIN32_FIND_DATAW fd{};
+        HANDLE hf = FindFirstFileExW(pat.c_str(), FindExInfoStandard, &fd,
+                                     FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
+        if (hf == INVALID_HANDLE_VALUE) {
+            if (GetLastError() == ERROR_FILE_NOT_FOUND) continue;
+            return false;
+        }
+        do {
+            const wchar_t* name = fd.cFileName;
+            if (name[0] == L'.' && (name[1] == L'\0' || (name[1] == L'.' && name[2] == L'\0'))) continue;
+            if ((fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0u) {
+                FindClose(hf);
+                return false;
+            }
+            if (++file_budget > 65536u) {
+                FindClose(hf);
+                return false;
+            }
+            std::wstring full = dir;
+            if (!full.empty() && full.back() != L'\\') full.push_back(L'\\');
+            full.append(name);
+            const std::wstring rel = (full.size() > root_dir.size() + 1u)
+                ? full.substr(root_dir.size() + 1u) : full;
+            const uint64_t ph = HashBytes(0x7F4A7C159E3779B9ULL,
+                                          reinterpret_cast<const uint8_t*>(rel.data()),
+                                          rel.size() * sizeof(wchar_t));
+            const uint64_t sz = (static_cast<uint64_t>(fd.nFileSizeHigh) << 32u) | fd.nFileSizeLow;
+            const uint64_t mt = (static_cast<uint64_t>(fd.ftLastWriteTime.dwHighDateTime) << 32u) | fd.ftLastWriteTime.dwLowDateTime;
+            const uint64_t h1 = crypto::HashKey64_Dispatch(ph, sz ^ mt);
+            const uint64_t h2 = crypto::HashKey64_Dispatch(ph ^ 0xA5A5A5A55A5A5A5AULL, mt + sz);
+            elo ^= h1; ehi += h2;
+            mlo ^= h1; mhi += h2;
+            if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0u) {
+                stack.push_back(std::move(full));
+            }
+        } while (FindNextFileW(hf, &fd));
+        const DWORD last_err = GetLastError();
+        FindClose(hf);
+        if (last_err != ERROR_NO_MORE_FILES) return false;
+    }
+    return true;
+}
+
+bool MixEnabledExternalModsIntoDigests(const std::wstring& game_dir, const std::wstring& pdx_dir,
+                                       uint64_t& elo, uint64_t& ehi,
+                                       uint64_t& mlo, uint64_t& mhi) noexcept {
+    const std::wstring dlc_load_path = pdx_dir + L"\\dlc_load.json";
+    if (GetFileAttributesW(dlc_load_path.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        return true; // No launcher dlc_load.json -> pure vanilla install
+    }
+    std::vector<uint8_t> raw;
+    if (!ReadSmallFile(dlc_load_path, raw, 1024u * 1024u)) return false;
+    json::Value root;
+    if (!json::Parse(std::string(reinterpret_cast<const char*>(raw.data()), raw.size()), root) ||
+        !root.IsObject()) {
+        return false; // Malformed dlc_load.json -> fail-closed
+    }
+    const json::Value* enabled = root.Get("enabled_mods");
+    if (!enabled) return true;
+    if (!enabled->IsArray()) return false;
+    size_t file_budget = 0;
+    for (const auto& entry : enabled->arr) {
+        if (!entry.IsString() || entry.s.empty()) return false;
+        std::wstring desc_path;
+        if (!NormalizeModPath(storage::Utf8ToWide(entry.s), pdx_dir, desc_path)) return false;
+        std::vector<uint8_t> desc_bytes;
+        if (!ReadSmallFile(desc_path, desc_bytes, 512u * 1024u)) return false;
+        const uint64_t dh = HashBytes(0x517CC1B727220A95ULL, desc_bytes.data(), desc_bytes.size());
+        elo = crypto::HashKey64_Dispatch(elo, dh);
+        ehi = crypto::HashKey64_Dispatch(ehi, dh ^ desc_bytes.size());
+        mlo = crypto::HashKey64_Dispatch(mlo, dh);
+        mhi = crypto::HashKey64_Dispatch(mhi, dh ^ desc_bytes.size());
+
+        const std::string desc_text(reinterpret_cast<const char*>(desc_bytes.data()), desc_bytes.size());
+        std::string target_utf8;
+        if (ExtractQuotedModField(desc_text, "archive", target_utf8)) {
+            std::wstring arc_path;
+            if (!NormalizeModPath(storage::Utf8ToWide(target_utf8), pdx_dir, arc_path)) return false;
+            if (!IsInsideRootNoCase(arc_path, game_dir) && !IsInsideRootNoCase(arc_path, pdx_dir)) {
+                WIN32_FILE_ATTRIBUTE_DATA afad{};
+                if (!GetFileAttributesExW(arc_path.c_str(), GetFileExInfoStandard, &afad) ||
+                    (afad.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0u) {
+                    return false;
+                }
+                const uint64_t sz = (static_cast<uint64_t>(afad.nFileSizeHigh) << 32u) | afad.nFileSizeLow;
+                const uint64_t mt = (static_cast<uint64_t>(afad.ftLastWriteTime.dwHighDateTime) << 32u) | afad.ftLastWriteTime.dwLowDateTime;
+                const uint64_t ah = crypto::HashKey64_Dispatch(dh, sz ^ mt);
+                elo ^= ah; ehi += ah; mlo ^= ah; mhi += ah;
+            }
+        } else if (ExtractQuotedModField(desc_text, "path", target_utf8)) {
+            std::wstring mod_dir;
+            if (!NormalizeModPath(storage::Utf8ToWide(target_utf8), pdx_dir, mod_dir)) return false;
+            if (!IsInsideRootNoCase(mod_dir, game_dir) && !IsInsideRootNoCase(mod_dir, pdx_dir)) {
+                if (!HashExternalDirectoryMetadata(mod_dir, elo, ehi, mlo, mhi, file_budget)) {
+                    return false;
+                }
+            }
+        } else {
+            return false; // Unknown descriptor layout -> fail-closed
+        }
+    }
+    return true;
+}
+
 bool ComputeEnvAndMapDigests(const sig::PeView& pe) noexcept {
     uint64_t ds_elo = 0, ds_ehi = 0, ds_mlo = 0, ds_mhi = 0;
     bool ds_ready = false;
@@ -593,6 +769,11 @@ bool ComputeEnvAndMapDigests(const sig::PeView& pe) noexcept {
                 mhi = crypto::HashKey64_Dispatch(mhi, h ^ bytes.size());
             }
         }
+    }
+
+    // Include external Workshop/local mods referenced by dlc_load.json (fail-closed on any ambiguity).
+    if (!MixEnabledExternalModsIntoDigests(game_dir, pdx_dir, elo, ehi, mlo, mhi)) {
+        return false;
     }
 
     const std::wstring cache_dir = storage::GetRootDir() + L"\\boot_cache";

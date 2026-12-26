@@ -173,13 +173,15 @@ std::string ReadLauncherHoi4Version(const std::wstring& game_dir) {
     return TrimAscii(root.GetString("version", ""));
 }
 
-std::vector<int> ParseVersionParts(const std::string& raw, bool* out_has_wildcard = nullptr) {
+std::vector<int> ParseVersionParts(const std::string& raw, bool* out_has_wildcard = nullptr,
+                                   std::string* out_prerelease = nullptr) {
     if (out_has_wildcard) *out_has_wildcard = false;
+    if (out_prerelease) out_prerelease->clear();
     std::vector<int> parts;
     std::string s = TrimAscii(raw);
     if (!s.empty() && (s[0] == 'v' || s[0] == 'V')) s.erase(s.begin());
     size_t i = 0;
-    while (i < s.size() && parts.size() < 4) {
+    while (i < s.size()) {
         if (s[i] == '*') {
             if (out_has_wildcard) *out_has_wildcard = true;
             break;
@@ -187,14 +189,65 @@ std::vector<int> ParseVersionParts(const std::string& raw, bool* out_has_wildcar
         if (!std::isdigit(static_cast<unsigned char>(s[i]))) break;
         int val = 0;
         while (i < s.size() && std::isdigit(static_cast<unsigned char>(s[i]))) {
-            if (val < 100000) val = val * 10 + (s[i] - '0');
+            if (val < 100000000) val = val * 10 + (s[i] - '0');
             ++i;
         }
         parts.push_back(val);
         if (i < s.size() && s[i] == '.') ++i;
         else break;
     }
+    if (out_prerelease && i < s.size() && s[i] == '-') {
+        const size_t plus = s.find('+', i + 1u);
+        *out_prerelease = ToLowerAscii(s.substr(i + 1u, (plus == std::string::npos) ? std::string::npos : (plus - i - 1u)));
+    }
     return parts;
+}
+
+int ComparePrerelease(const std::string& a, const std::string& b) noexcept {
+    if (a == b) return 0;
+    if (a.empty()) return 1;  // final release > pre-release
+    if (b.empty()) return -1; // pre-release < final release
+    size_t ia = 0, ib = 0;
+    while (ia < a.size() && ib < b.size()) {
+        const size_t ea = std::min(a.find('.', ia), a.size());
+        const size_t eb = std::min(b.find('.', ib), b.size());
+        const std::string_view ta(a.data() + ia, ea - ia);
+        const std::string_view tb(b.data() + ib, eb - ib);
+        if (ta != tb) {
+            auto is_num = [](std::string_view t) noexcept {
+                if (t.empty()) return false;
+                for (char c : t) if (c < '0' || c > '9') return false;
+                return true;
+            };
+            const bool na = is_num(ta), nb = is_num(tb);
+            if (na && nb) {
+                size_t pa = 0, pb = 0;
+                while (pa + 1u < ta.size() && ta[pa] == '0') ++pa;
+                while (pb + 1u < tb.size() && tb[pb] == '0') ++pb;
+                const auto da = ta.substr(pa), db = tb.substr(pb);
+                if (da.size() != db.size()) return da.size() < db.size() ? -1 : 1;
+                return da < db ? -1 : 1;
+            }
+            if (na != nb) return na ? -1 : 1;
+            // Split alpha/num suffix (e.g. "rc1" vs "rc2", "rc2" vs "rc10")
+            size_t ka = 0, kb = 0;
+            while (ka < ta.size() && kb < tb.size() && ta[ka] == tb[kb] &&
+                   !(ta[ka] >= '0' && ta[ka] <= '9')) { ++ka; ++kb; }
+            const auto ra = ta.substr(ka), rb = tb.substr(kb);
+            if (is_num(ra) && is_num(rb)) {
+                size_t pa = 0, pb = 0;
+                while (pa + 1u < ra.size() && ra[pa] == '0') ++pa;
+                while (pb + 1u < rb.size() && rb[pb] == '0') ++pb;
+                const auto da = ra.substr(pa), db = rb.substr(pb);
+                if (da.size() != db.size()) return da.size() < db.size() ? -1 : 1;
+                return da < db ? -1 : 1;
+            }
+            return ta < tb ? -1 : 1;
+        }
+        ia = (ea < a.size()) ? (ea + 1u) : ea;
+        ib = (eb < b.size()) ? (eb + 1u) : eb;
+    }
+    return (ia >= a.size()) ? -1 : 1;
 }
 
 bool HttpGetBytes(const std::string& url, DWORD max_bytes, bool track_progress,
@@ -680,10 +733,14 @@ void RunDownloadWorker(bool relaunch_game) noexcept {
 
 void RemoveFileSafe(const std::filesystem::path& p, CacheClearResult& res) noexcept {
     std::error_code ec;
-    if (!std::filesystem::exists(p, ec)) return;
-    if (std::filesystem::is_regular_file(p, ec)) {
+    const bool exists = std::filesystem::exists(p, ec);
+    if (ec) { res.ok = false; return; }
+    if (!exists) return;
+    const bool is_reg = std::filesystem::is_regular_file(p, ec);
+    if (ec) { res.ok = false; return; }
+    if (is_reg) {
         const auto sz = std::filesystem::file_size(p, ec);
-        if (!ec && std::filesystem::remove(p, ec)) {
+        if (!ec && std::filesystem::remove(p, ec) && !ec) {
             res.files_removed += 1;
             res.bytes_freed += static_cast<uint64_t>(sz);
         } else {
@@ -694,8 +751,15 @@ void RemoveFileSafe(const std::filesystem::path& p, CacheClearResult& res) noexc
 
 void ClearDirectoryContents(const std::filesystem::path& dir, CacheClearResult& res) noexcept {
     std::error_code iter_ec;
-    if (!std::filesystem::exists(dir, iter_ec) || iter_ec || !std::filesystem::is_directory(dir, iter_ec) || iter_ec) return;
-    for (std::filesystem::recursive_directory_iterator it(dir, iter_ec), end; !iter_ec && it != end; it.increment(iter_ec)) {
+    const bool exists = std::filesystem::exists(dir, iter_ec);
+    if (iter_ec) { res.ok = false; return; }
+    if (!exists) return;
+    const bool is_dir = std::filesystem::is_directory(dir, iter_ec);
+    if (iter_ec) { res.ok = false; return; }
+    if (!is_dir) return;
+    std::filesystem::recursive_directory_iterator it(dir, iter_ec), end;
+    if (iter_ec) { res.ok = false; return; }
+    for (; !iter_ec && it != end; it.increment(iter_ec)) {
         std::error_code f_ec;
         if (it->is_regular_file(f_ec) && !f_ec) {
             const auto sz = it->file_size(f_ec);
@@ -705,15 +769,19 @@ void ClearDirectoryContents(const std::filesystem::path& dir, CacheClearResult& 
             } else {
                 res.ok = false;
             }
+        } else if (f_ec) {
+            res.ok = false;
         }
     }
+    if (iter_ec) res.ok = false;
 }
 
 } // namespace
 
 int CompareVersions(const std::string& a, const std::string& b) noexcept {
-    const auto pa = ParseVersionParts(a);
-    const auto pb = ParseVersionParts(b);
+    std::string pre_a, pre_b;
+    const auto pa = ParseVersionParts(a, nullptr, &pre_a);
+    const auto pb = ParseVersionParts(b, nullptr, &pre_b);
     const size_t n = std::max(pa.size(), pb.size());
     for (size_t i = 0; i < n; ++i) {
         const int va = (i < pa.size()) ? pa[i] : 0;
@@ -721,7 +789,7 @@ int CompareVersions(const std::string& a, const std::string& b) noexcept {
         if (va < vb) return -1;
         if (va > vb) return 1;
     }
-    return 0;
+    return ComparePrerelease(pre_a, pre_b);
 }
 
 Hoi4Compat CheckHoi4Compatibility(const std::string& current_hoi4_ver,

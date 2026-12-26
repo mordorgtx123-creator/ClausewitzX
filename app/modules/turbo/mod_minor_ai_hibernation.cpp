@@ -62,7 +62,7 @@ namespace {
 using FnCountryAiUpdate = void(__fastcall*)(void* country_ai);
 using FnGetCountry      = void*(__fastcall*)(void* country_ai);
 using FnCountryIsAi     = uint8_t(__fastcall*)(void* country);
-using FnDiploHasWar     = uint8_t(__fastcall*)(void* diplo_mgr);
+using FnDiploHasWar     = uint8_t(__fastcall*)(const void* diplo_mgr, uint8_t flag);
 
 FnCountryAiUpdate g_orig_ai_update   = nullptr;
 FnGetCountry      g_fn_get_country   = nullptr;
@@ -139,7 +139,7 @@ void __fastcall DetourCountryAiUpdate(void* country_ai) {
         return;
     }
     // Never hibernate countries at war.
-    if (g_fn_has_war(diplo_mgr) != 0) {
+    if (g_fn_has_war(diplo_mgr, 0u) != 0) {
         g_ai_checks.add(1u);
         g_orig_ai_update(country_ai);
         return;

@@ -942,7 +942,20 @@ FnScriptValEval g_orig_sv_eval  = nullptr;
 std::atomic<uint32_t> g_trig_mask{0};
 std::atomic<uint32_t> g_trig_hooked{0};
 std::atomic<bool>     g_trig_verify{false};
-std::atomic<bool>     g_trig_record_stats{false};
+std::atomic<bool>     g_trig_bench_diag{false};
+inline bool ShouldRecordTriggerStats() noexcept {
+#if !defined(TURBO_PURE_UNIT_TESTS) || !TURBO_PURE_UNIT_TESTS
+    return g_trig_bench_diag.load(std::memory_order_relaxed) || perf::Enabled();
+#else
+    return g_trig_bench_diag.load(std::memory_order_relaxed);
+#endif
+}
+inline void IncStat(std::atomic<uint64_t>& c) noexcept {
+    c.store(c.load(std::memory_order_relaxed) + 1u, std::memory_order_relaxed);
+}
+inline void AddStat(std::atomic<uint64_t>& c, uint64_t delta) noexcept {
+    if (delta) c.store(c.load(std::memory_order_relaxed) + delta, std::memory_order_relaxed);
+}
 
 std::atomic<bool>     g_kind_tripped[6]{}; // 0=and,1=or,2=nor,3=script_val,4=flat_pgo,5=jit
 std::atomic<uint32_t> g_kind_canary_ok[6]{};
@@ -1643,28 +1656,28 @@ struct alignas(64) LiveTriggerWorkerSlot {
     uint8_t  in_canary{0};
     uint8_t  sv_depth{0};
     uint8_t  pad[2]{};
-    uint64_t hits{0};
-    uint64_t misses{0};
-    uint64_t bypass_canary{0};
-    uint64_t bypass_tooltip{0};
-    uint64_t bypass_recursion{0};
-    uint64_t bypass_epoch{0};
-    uint64_t bypass_null{0};
-    uint64_t bypass_other{0};
-    uint64_t flattened_trees{0};
-    uint64_t multi_level_flattened{0};
-    uint64_t flat_evals{0};
-    uint64_t pgo_reorders{0};
-    uint64_t jit_evals{0};
-    uint64_t direct_orig_bypasses{0};
-    uint64_t inlined_leaf_evals{0};
-    uint64_t virtual_leaf_evals{0};
-    uint64_t rej_cold{0};
-    uint64_t rej_no_inline{0};
-    uint64_t rej_too_big{0};
-    uint64_t rej_callv3{0};
-    uint64_t rej_slot_coll{0};
-    uint64_t rej_arena_full{0};
+    std::atomic<uint64_t> hits{0};
+    std::atomic<uint64_t> misses{0};
+    std::atomic<uint64_t> bypass_canary{0};
+    std::atomic<uint64_t> bypass_tooltip{0};
+    std::atomic<uint64_t> bypass_recursion{0};
+    std::atomic<uint64_t> bypass_epoch{0};
+    std::atomic<uint64_t> bypass_null{0};
+    std::atomic<uint64_t> bypass_other{0};
+    std::atomic<uint64_t> flattened_trees{0};
+    std::atomic<uint64_t> multi_level_flattened{0};
+    std::atomic<uint64_t> flat_evals{0};
+    std::atomic<uint64_t> pgo_reorders{0};
+    std::atomic<uint64_t> jit_evals{0};
+    std::atomic<uint64_t> direct_orig_bypasses{0};
+    std::atomic<uint64_t> inlined_leaf_evals{0};
+    std::atomic<uint64_t> virtual_leaf_evals{0};
+    std::atomic<uint64_t> rej_cold{0};
+    std::atomic<uint64_t> rej_no_inline{0};
+    std::atomic<uint64_t> rej_too_big{0};
+    std::atomic<uint64_t> rej_callv3{0};
+    std::atomic<uint64_t> rej_slot_coll{0};
+    std::atomic<uint64_t> rej_arena_full{0};
     LiveScriptValMemo sv_memo{};
 };
 constexpr size_t kLiveTrigWorkers = 64;
@@ -2108,8 +2121,8 @@ uint8_t __fastcall DetourCompositeTrig(FnTrigEval orig, void* trig, void* scope)
     int32_t child_count = 0;
     std::memcpy(&child_count, static_cast<const uint8_t*>(trig) + 0x14, 4);
     if (child_count <= 0) {
-        if (g_trig_record_stats.load(std::memory_order_relaxed)) {
-            if (auto* w = ClaimTriggerWorker()) ++w->hits;
+        if (ShouldRecordTriggerStats()) {
+            if (auto* w = ClaimTriggerWorker()) IncStat(w->hits);
         }
         return (KindIdx == 1u) ? 0u : 1u;
     }
@@ -2139,7 +2152,7 @@ uint8_t __fastcall DetourCompositeTrig(FnTrigEval orig, void* trig, void* scope)
         }
         const uint32_t packed = matched_fn(trig, scope);
         if (packed & jit::kJitFallbackSentinel) [[unlikely]] {
-            if (g_trig_record_stats.load(std::memory_order_relaxed)) ++w->bypass_other;
+            if (ShouldRecordTriggerStats()) IncStat(w->bypass_other);
             return orig(trig, scope);
         }
         const uint8_t jres = static_cast<uint8_t>(packed & 1u);
@@ -2150,7 +2163,7 @@ uint8_t __fastcall DetourCompositeTrig(FnTrigEval orig, void* trig, void* scope)
             w->in_canary = 0u;
             if (jres != ores) {
                 g_kind_tripped[5].store(true, std::memory_order_release);
-                if (g_trig_record_stats.load(std::memory_order_relaxed)) ++w->bypass_canary;
+                if (ShouldRecordTriggerStats()) IncStat(w->bypass_canary);
                 char msg[192]{};
                 std::snprintf(msg, sizeof(msg),
                               "[TRIGGER] v5.2 L2-JIT canary mismatch kind=%u trig=%p jit=%u orig=%u -> fail-closed",
@@ -2160,20 +2173,20 @@ uint8_t __fastcall DetourCompositeTrig(FnTrigEval orig, void* trig, void* scope)
             }
             g_kind_canary_ok[5].fetch_add(1u, std::memory_order_relaxed);
         }
-        if (g_trig_record_stats.load(std::memory_order_relaxed)) {
-            ++w->jit_evals;
-            w->inlined_leaf_evals += (packed >> 8u) & 0xFFu;
-            w->virtual_leaf_evals += (packed >> 16u) & 0xFFu;
+        if (ShouldRecordTriggerStats()) {
+            IncStat(w->jit_evals);
+            AddStat(w->inlined_leaf_evals, (packed >> 8u) & 0xFFu);
+            AddStat(w->virtual_leaf_evals, (packed >> 16u) & 0xFFu);
         }
         return jres;
     }
 
     // 2. ZERO-INTERPRETER-TAX MISS PATH: once 96 KiB L2 arena is full -> instant tail-call!
     if (g_jit_arena_full.load(std::memory_order_relaxed)) [[likely]] {
-        if (g_trig_record_stats.load(std::memory_order_relaxed)) {
+        if (ShouldRecordTriggerStats()) {
             if (auto* w = ClaimTriggerWorker()) {
-                ++w->direct_orig_bypasses;
-                ++w->rej_arena_full;
+                IncStat(w->direct_orig_bypasses);
+                IncStat(w->rej_arena_full);
             }
         }
         return orig(trig, scope);
@@ -2267,11 +2280,11 @@ uint8_t __fastcall DetourCompositeTrig(FnTrigEval orig, void* trig, void* scope)
         obs = g_hot_counts_v4[cslot].ObserveTwoPhase(tagged_root, elite_thresh, kHotCountColdEvict, hr >= 2u);
     }
     if (obs != 1) [[likely]] {
-        if (g_trig_record_stats.load(std::memory_order_relaxed)) {
+        if (ShouldRecordTriggerStats()) {
             if (auto* w = ClaimTriggerWorker()) {
-                ++w->direct_orig_bypasses;
-                if (obs == 0) ++w->rej_cold;
-                else if (obs == 3) ++w->rej_slot_coll;
+                IncStat(w->direct_orig_bypasses);
+                if (obs == 0) IncStat(w->rej_cold);
+                else if (obs == 3) IncStat(w->rej_slot_coll);
             }
         }
         return orig(trig, scope);
@@ -2288,12 +2301,12 @@ uint8_t __fastcall DetourCompositeTrig(FnTrigEval orig, void* trig, void* scope)
     const bool use_inline = (mask & 128u) != 0u;
     if (!BuildV4JitCandidate(trig, scope, static_cast<uint8_t>(KindIdx), use_inline,
                             cand_specs, cand_nodes, cand_v22, cand_v3, cand_n, has_inl, all_pure, multi_lvl, rej)) {
-        if (g_trig_record_stats.load(std::memory_order_relaxed)) {
+        if (ShouldRecordTriggerStats()) {
             if (auto* w = ClaimTriggerWorker()) {
-                ++w->direct_orig_bypasses;
-                if (rej == TrigRejectReason::NoInline) ++w->rej_no_inline;
-                else if (rej == TrigRejectReason::TooBig) ++w->rej_too_big;
-                else if (rej == TrigRejectReason::CallV3OrV2) ++w->rej_callv3;
+                IncStat(w->direct_orig_bypasses);
+                if (rej == TrigRejectReason::NoInline) IncStat(w->rej_no_inline);
+                else if (rej == TrigRejectReason::TooBig) IncStat(w->rej_too_big);
+                else if (rej == TrigRejectReason::CallV3OrV2) IncStat(w->rej_callv3);
             }
         }
         return orig(trig, scope);
@@ -2366,14 +2379,14 @@ int64_t* __fastcall DetourScriptValEval(const void* self, int64_t* out_val, void
     if (!w) return g_orig_sv_eval(self, out_val, scope, a4);
     if (g_kind_tripped[3].load(std::memory_order_relaxed) || !self || !out_val || !scope || a4 != nullptr ||
         *(static_cast<const uint8_t*>(self) + 0x9) != 0 || w->sv_depth > 0) {
-        if (g_trig_record_stats.load(std::memory_order_relaxed)) ++w->bypass_other;
+        if (ShouldRecordTriggerStats()) IncStat(w->bypass_other);
         return g_orig_sv_eval(self, out_val, scope, a4);
     }
     const uint64_t epoch = GetTriggerEpoch();
     ScopeFpStatus fp_st = ScopeFpStatus::NullPtr;
     const uint64_t fp = ComputeScopeFingerprint(scope, fp_st);
     if (!epoch || fp_st != ScopeFpStatus::Ok) {
-        if (g_trig_record_stats.load(std::memory_order_relaxed)) ++w->bypass_epoch;
+        if (ShouldRecordTriggerStats()) IncStat(w->bypass_epoch);
         return g_orig_sv_eval(self, out_val, scope, a4);
     }
     const uintptr_t sa = reinterpret_cast<uintptr_t>(self);
@@ -2386,22 +2399,22 @@ int64_t* __fastcall DetourScriptValEval(const void* self, int64_t* out_val, void
             --w->sv_depth;
             if (*out_val != cached) {
                 g_kind_tripped[3].store(true, std::memory_order_release);
-                ++w->bypass_canary;
+                IncStat(w->bypass_canary);
                 return ret;
             }
             g_kind_canary_ok[3].fetch_add(1u, std::memory_order_relaxed);
-            ++w->hits;
+            IncStat(w->hits);
             return ret;
         }
         *out_val = cached;
-        if (g_trig_record_stats.load(std::memory_order_relaxed)) ++w->hits;
+        if (ShouldRecordTriggerStats()) IncStat(w->hits);
         return out_val;
     }
     ++w->sv_depth;
     int64_t* ret = g_orig_sv_eval(self, out_val, scope, a4);
     --w->sv_depth;
     if (GetTriggerEpoch() == epoch) w->sv_memo.Store(epoch, sa, fp, *out_val);
-    if (g_trig_record_stats.load(std::memory_order_relaxed)) ++w->misses;
+    if (ShouldRecordTriggerStats()) IncStat(w->misses);
     return ret;
 }
 
@@ -2502,7 +2515,7 @@ public:
         if (cfg.SubhookEnabled(desc_, "sub_trigger_leaf_inline", true))  mask |= 128u;
         g_trig_verify.store(cfg.ExperimentalSubhookEnabled(desc_, "sub_trigger_verify_parity", false),
                             std::memory_order_relaxed);
-        g_trig_record_stats.store(cfg.bench_recording ? cfg.BenchDiagnostics() : perf::Enabled(), std::memory_order_relaxed);
+        g_trig_bench_diag.store(cfg.bench_recording && cfg.BenchDiagnostics(), std::memory_order_relaxed);
         g_trig_mask.store(mask & (hooked | 16u | 32u | 64u | 128u), std::memory_order_release);
     }
 
@@ -2570,28 +2583,28 @@ void ReadLiveTriggerCacheStats(LiveTriggerCacheStats& out) noexcept {
     out = {};
     for (const auto& w : g_trig_workers) {
         if (w.tid.load(std::memory_order_relaxed) == 0) continue;
-        out.hits += w.hits;
-        out.misses += w.misses;
-        out.bypass_canary += w.bypass_canary;
-        out.bypass_tooltip += w.bypass_tooltip;
-        out.bypass_recursion += w.bypass_recursion;
-        out.bypass_epoch += w.bypass_epoch;
-        out.bypass_null += w.bypass_null;
-        out.bypass_other += w.bypass_other;
-        out.flattened_trees += w.flattened_trees;
-        out.multi_level_flattened += w.multi_level_flattened;
-        out.flat_evals += w.flat_evals;
-        out.pgo_reorders += w.pgo_reorders;
-        out.jit_evals += w.jit_evals;
-        out.direct_orig_bypasses += w.direct_orig_bypasses;
-        out.inlined_leaf_evals += w.inlined_leaf_evals;
-        out.virtual_leaf_evals += w.virtual_leaf_evals;
-        out.rej_cold += w.rej_cold;
-        out.rej_no_inline += w.rej_no_inline;
-        out.rej_too_big += w.rej_too_big;
-        out.rej_callv3 += w.rej_callv3;
-        out.rej_slot_coll += w.rej_slot_coll;
-        out.rej_arena_full += w.rej_arena_full;
+        out.hits += w.hits.load(std::memory_order_relaxed);
+        out.misses += w.misses.load(std::memory_order_relaxed);
+        out.bypass_canary += w.bypass_canary.load(std::memory_order_relaxed);
+        out.bypass_tooltip += w.bypass_tooltip.load(std::memory_order_relaxed);
+        out.bypass_recursion += w.bypass_recursion.load(std::memory_order_relaxed);
+        out.bypass_epoch += w.bypass_epoch.load(std::memory_order_relaxed);
+        out.bypass_null += w.bypass_null.load(std::memory_order_relaxed);
+        out.bypass_other += w.bypass_other.load(std::memory_order_relaxed);
+        out.flattened_trees += w.flattened_trees.load(std::memory_order_relaxed);
+        out.multi_level_flattened += w.multi_level_flattened.load(std::memory_order_relaxed);
+        out.flat_evals += w.flat_evals.load(std::memory_order_relaxed);
+        out.pgo_reorders += w.pgo_reorders.load(std::memory_order_relaxed);
+        out.jit_evals += w.jit_evals.load(std::memory_order_relaxed);
+        out.direct_orig_bypasses += w.direct_orig_bypasses.load(std::memory_order_relaxed);
+        out.inlined_leaf_evals += w.inlined_leaf_evals.load(std::memory_order_relaxed);
+        out.virtual_leaf_evals += w.virtual_leaf_evals.load(std::memory_order_relaxed);
+        out.rej_cold += w.rej_cold.load(std::memory_order_relaxed);
+        out.rej_no_inline += w.rej_no_inline.load(std::memory_order_relaxed);
+        out.rej_too_big += w.rej_too_big.load(std::memory_order_relaxed);
+        out.rej_callv3 += w.rej_callv3.load(std::memory_order_relaxed);
+        out.rej_slot_coll += w.rej_slot_coll.load(std::memory_order_relaxed);
+        out.rej_arena_full += w.rej_arena_full.load(std::memory_order_relaxed);
     }
     out.rej_slot_coll += g_rej_slot_coll_pub.load(std::memory_order_relaxed);
     out.rej_arena_full += g_rej_arena_full_pub.load(std::memory_order_relaxed);

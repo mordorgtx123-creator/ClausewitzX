@@ -259,8 +259,8 @@ public:
         const bool default_tw = sched::DefaultTaskWaitForClass(g_lpt_policy.cpu_class);
         if (cfg.SubhookEnabled(desc_, "sub_lpt_task_wait", default_tw)) mask |= 4u;
         const bool eco = cfg.SubhookEnabled(desc_, "sub_lpt_ecoqos", true);
-        if (mask && eco) (void)hw::DisableProcessEcoQosDynamic();
-        else if (!mask)  (void)hw::RestoreProcessEcoQosDynamic();
+        if (mask && eco) (void)hw::SetEcoQosDisableRequest(hw::EcoQosOwner::LptScheduler, true);
+        else             (void)hw::SetEcoQosDisableRequest(hw::EcoQosOwner::LptScheduler, false);
         g_lpt_mask.store(mask & hooked, std::memory_order_release);
     }
 
@@ -295,7 +295,7 @@ public:
 
     void shutdown() override {
         g_lpt_mask.store(0, std::memory_order_release);
-        (void)hw::RestoreProcessEcoQosDynamic();
+        (void)hw::SetEcoQosDisableRequest(hw::EcoQosOwner::LptScheduler, false);
     }
 };
 } // namespace
